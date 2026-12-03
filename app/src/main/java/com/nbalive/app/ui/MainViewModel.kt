@@ -135,8 +135,6 @@ data class PlayerUiState(
     val streamUrl: String? = null,
     /** 拉流所需 Referer（源站有防盗链） */
     val streamReferer: String? = null,
-    /** 无法静态解析时的网页播放地址（WebView 承载） */
-    val webFallbackUrl: String? = null,
     /**
      * 是否录像回放（VOD）。只有 `playReplay()` 置 true；直播恒 false。
      * 播放器据此**仅对录像**画可拖拽进度条，直播永远不画（避免误触跳离直播边缘）。
@@ -147,15 +145,6 @@ data class PlayerUiState(
      * 只有 VOD 会用到；直播恒 0。
      */
     val initialSeekMs: Long = 0L,
-    /** streamUrl 是否来自 WebView 嗅探：失败时退回 WebView，而不是拉黑线路 */
-    val sniffedStream: Boolean = false,
-    /** 嗅探到但直连失败的地址：不再重试同一个，避免 嗅探→失败→退回→再嗅探 的死循环 */
-    val failedSniffUrl: String? = null,
-    /**
-     * 升级失败过的**播放页**（m3u8 每轮签名不同，只挡 URL 挡不住回环）：
-     * 同一播放页本轮不再嗅探升级，退回网页后就老实待在网页里。
-     */
-    val failedSniffPage: String? = null,
     val errorMessage: String? = null,
     /**
      * 是否处于**彻底播不出来**的状态。
@@ -184,17 +173,8 @@ data class PlayerUiState(
      */
     val playbackSuspect: Boolean = false,
     /**
-     * **本条线路**的死胡同是否已经执行过换线处置（P18 去重账，v1.2.26 语义修正）。
-     *
-     * ⚠️ 修复前 [onPageDeadEnd] 拿 [playbackSuspect] 当"已处理"的守卫，
-     * 而恢复条 1.5 秒就通过 `onDeadEndSuspectOnly` 把它置成 true（那是 P18
-     * 为堵"1.5~9.5 秒坏小窗窗口"加的**健康信号**）。于是 9.5 秒自动换线与
-     * 用户点「换线路」双双被守卫吞掉 —— 两个出口同时失灵，用户卡在源站的
-     * 死面板上，正是这个功能要修的事故本身。
-     *
-     * 现在"已处理"换成本标志：它只由 [onPageDeadEnd] 写、只由 [onPageDeadEnd] 读，
-     * 随线路切换/返回复位；[playbackSuspect] 回归纯粹的健康信号。
-     * 判据测试：`PageDeadEndTest.恢复条已上报疑似后 自动换线与换线路按钮仍必须生效`。
+     * 死胡同去重账（WebView 残留字段，2026-12-03 移除 WebView 后已无实际消费者，
+     * 随线路切换/返回复位）。保留字段仅为兼容既有状态写入，待后续清理。
      */
     val deadEndHandled: Boolean = false,
     /**
@@ -208,17 +188,9 @@ data class PlayerUiState(
      * 「用户要求重连」的自增意图序号。
      *
      * ⚠️ 为什么需要它（2026-11-17「视频播放失败时，有时候刷新没反应」）：
-     * [MainViewModel.reconnect] 原本只是再调一次 `play(selectedIndex)`，而 `play()`
-     * 在网页承载的两条分支上，**两次状态写入之间没有任何挂起点**：
-     *  - 嗅探缓存命中：先写 `streamUrl = null`，同一轮里又写回逐字相同的缓存地址；
-     *  - 缓存未命中：先写 `webFallbackUrl = null`，同一轮里又写回同一个播放页。
-     * StateFlow / Compose 快照会把「变了又变回来」合并掉，界面观察不到中间态，
-     * 于是 [com.nbalive.app.ui.screens.LineSwitchPolicy] 判 Ignore、
-     * `WebSurface` 的 navigationTag 判相同不调 loadUrl —— 用户点了刷新，**什么都没发生**。
-     *
-     * 只有静态直连那条分支中间有 `resolveStream` 这个挂起点，所以现象才是「有时候」：
-     * 实测（雷电 / Android 14）直连线路重连会看到 Release → m3u8 OK → Init，
-     * 网页承载的线路（过滤掉主播线路后的大多数）全部空转。
+     * [MainViewModel.reconnect] 只是再调一次 `play(selectedIndex)`，而重新解析出的
+     * 地址可能逐字不变（直播 m3u8 签名在有效期内复用）。StateFlow / Compose
+     * 快照会把「变了又变回来」合并掉，界面若只看地址判"没变化"就什么都不做。
      *
      * 所以重连必须表达成一次**意图**，而不是一个地址：界面把它进 effect key，
      * 并在本轮未消费时强制重投一次。序号只在点击那一次生效，
@@ -562,26 +534,12 @@ class MainViewModel(
      */
     private val failedSources = SourceFailureBook()
 
-    /**
-     * 已经嗅探成功过的播放页 -> m3u8 的短期缓存（2026-10-30「解析播放太慢」）。
-     *
-     * 过滤掉主播线路后，剩下的 JRKAN 线路全部只能走 WebView：
-     * 加载播放页（外部脚本 parser-blocking，实测 0.1~27 秒）→ 页面里的播放器发 m3u8 请求
-     * → 嗅探 → 升级 ExoPlayer。再点开同一场时这条链路会**从头再走一遍**，
-     * 尽管上一次已经拿到过带签名的可直连地址（`expire` 往往在几小时后）。
-     *
-     * 规则与失效路径（直连失败必须作废）见 [SniffedPlaylistCache]。
-     */
-    private val sniffedPlaylists = SniffedPlaylistCache()
-
     /** 单调时钟（毫秒）：不受用户改系统时间影响，与 [SourceFailureBook] 共用（U5：走注入的 [clock]）。 */
     private fun nowMs(): Long = clock()
 
     /**
-     * 墙钟（毫秒）：给 [SniffedPlaylistCache] 用（U5：走注入的 [wallClock]）。
-     *
-     * 缓存有效期来自源站签名的**绝对时间戳**（`expire`），必须与墙钟同基准；
-     * 用单调时钟会把 2026 年的时间戳当成"几亿毫秒后"。
+     * 墙钟（毫秒）：给比分板 TTL 判定用（U5：走注入的 [wallClock]）。
+     * 比分 TTL 用相对时长，但注入的时钟需要在测试里可控。
      */
     private fun wallNowMs(): Long = wallClock()
 
@@ -606,12 +564,8 @@ class MainViewModel(
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /**
-     * 已经**自动换线试过**的线路下标（线上黑屏修复，见 [onPlaybackSuspect]）。
-     *
-     * 每条线路只自动试一次：否则一条死线路与另一条死线路之间会来回跳，
-     * 把源站的播放页请求量翻倍（同 `play` 里 `MAX_FALLBACK_CANDIDATES` 的理由）。
-     * 换一场比赛时清空（[playMatch]）；用户**主动**点某条线时把那条移出
-     * （[selectSignal]）——用户的选择要能再试一次。
+     * 自动换线去重账（WebView 残留，移除 WebView 后已无 add 写入点）。
+     * 保留仅为兼容既有 clear/remove 调用，待后续清理。
      */
     private val autoTriedIndices = mutableSetOf<Int>()
 
@@ -777,12 +731,8 @@ class MainViewModel(
         copy(playbackSuspect = suspect)
 
     /**
-     * 记一笔「本条线路的死胡同已处置」（P18 去重账，与 [markPlaybackSuspect] 分开）。
-     *
-     * ⚠️ 修复前 [onPageDeadEnd] 用 playbackSuspect 当"已处理"守卫，而恢复条
-     * 1.5 秒就把它置成了 true（P18 的健康信号）—— 9.5 秒自动换线与
-     * 「换线路」按钮双双被吞（v1.2.26 修复）。现在守卫只认这本独立的账，
-     * 随线路切换/返回复位。
+     * 记一笔「本条线路的死胡同已处置」（WebView 残留，移除 WebView 后已无调用点）。
+     * 保留仅为兼容既有状态结构，待后续清理。
      */
     private fun PlayerUiState.markDeadEndHandled(): PlayerUiState =
         copy(deadEndHandled = true)
@@ -797,20 +747,6 @@ class MainViewModel(
     private var loadJob: Job? = null
     private var refreshJob: Job? = null
     private var replayJob: Job? = null
-
-    /**
-     * 「直连失败、退回网页」之后的宽限计时（2026-10-30 解析播放太慢）。
-     *
-     * 判据与取值依据见 [SniffRecoveryPolicy]。宽限期内页面重新产出可用的流就取消；
-     * 任何"重新开始播/换线/离开播放页"的动作也必须取消，否则旧计时会把新线路误判成死线。
-     */
-    private var sniffRecoveryJob: Job? = null
-
-    /** 取消上一条线的恢复计时。 */
-    private fun cancelSniffRecovery() {
-        sniffRecoveryJob?.cancel()
-        sniffRecoveryJob = null
-    }
 
     init {
         // 冷启动：**不**强制刷新 —— 命中 fix-data 的 30 秒列表短缓存时
@@ -894,7 +830,6 @@ class MainViewModel(
             return false
         }
         playJob?.cancel()
-        cancelSniffRecovery()
         loadJob?.cancel()
         detailJob?.cancel()
         failedSources.clearAll()
@@ -1217,17 +1152,10 @@ class MainViewModel(
         state.signals.getOrNull(index)?.let { failedSources.clear(it.pageUrl) }
         // 用户主动选 = 也从"自动换线试过"的名单里拿掉，让它还能被自动重试
         autoTriedIndices.remove(index)
-        // 用户主动换线 = 换了个播放页，"这个页升级失败过"的记录不再适用。
-        // ⚠️ 必须**无条件清空**：
-        // 之前写成 `if (it.failedSniffPage == newPage) null else it.failedSniffPage`
-        // 只会清掉"切回同一个页"的情况 —— 用户切到**另一条**线时旧记录还在，
-        // 之后切回那条线时嗅探升级会被静默拒绝，用户看不到任何提示。
-        // 用户主动选择 = 给它一次新机会。
         _playerState.update {
             it.copy(
                 selectedIndex = index,
                 resolving = true,
-                failedSniffPage = null,
                 // 用户主动点线路 = 一次"再试这条"的意图（2026-11-17「刷新没反应」）：
                 // 点的是**当前那条**时地址不会变，界面只看地址就会 Ignore，
                 // 于是"重复点同一条线路"这个自救动作根本不存在。
@@ -1242,15 +1170,9 @@ class MainViewModel(
      * 直播地址带时效签名，过期后画面卡住/黑屏，重连可拿新地址；
      * 同时清除该线路的失败记录（用户主动重连 = 再给一次机会）。
      *
-     * ⚠️ 这里**不清** failedSniffPage：
-     * 嗅探升级失败过的播放页，重连时重新嗅探一遍又会把整条页面链重放一次
-     * （WebView 销毁重建 + 4~6 个文档 + 1 个 m3u8），
-     * 用户每点一次"重连"就是一轮完整重放 —— 这是最容易把源站打出限流的路径。
-     * 真要恢复这条线，用户可以主动切走再切回来（selectSignal）。
-     *
      * ⚠️ 必须递增 [PlayerUiState.reconnectNonce]（2026-11-17「刷新没反应」）：
-     * 光调 `play()` 不够 —— 网页承载的两条分支会把同一个地址/同一个播放页
-     * 原地写回，界面判"没变化"就什么都不做。意图要显式传下去。
+     * 光调 `play()` 不够 —— 重新解析出的地址可能逐字不变，
+     * 界面若只看地址判"没变化"就什么都不做。意图要显式传下去。
      */
     fun reconnect() {
         val state = _playerState.value
@@ -1287,8 +1209,6 @@ class MainViewModel(
         // 播非录像比赛：清掉录像暂存（双保险②，与 recordReplayPosition 的 isVod 门控互补）。
         currentReplay = null
         playJob?.cancel()
-        // 换场后，上一场“直连失败退回网页”的宽限计时不再有意义
-        cancelSniffRecovery()
         loadJob?.cancel()
         // 详情页那条拉线路的任务也要停：否则它晚回来会把**上一场**的线路
         // 写进当前详情页
@@ -1375,7 +1295,6 @@ class MainViewModel(
      */
     private fun play(index: Int) {
         playJob?.cancel()
-        cancelSniffRecovery()
         playJob = viewModelScope.launch {
             val state = _playerState.value
             if (state.signals.isEmpty()) {
@@ -1392,54 +1311,25 @@ class MainViewModel(
 
             _playerState.update {
                 it.copy(resolving = true, streamUrl = null, streamReferer = null,
-                    webFallbackUrl = null, sniffedStream = false, failedSniffUrl = null,
                     // 重新开始解析：上一轮"播不出来 / 疑似异常"的判定全部作废
                     playbackDead = false, playbackSuspect = false,
-                    // 新会话：死胡同账也要清零（否则换场后第一次真死胡同被旧账吞掉）
                     deadEndHandled = false)
                         .withError(null)
             }
 
-            // 候选顺序：用户选中的那条优先，其余可直连线路依次兜底。
-            // 选中的是网页线路时不生成任何候选——尊重用户的选择。
-            //
-            // ⚠️ 但"网页线路"如果**上一次已经嗅探成功过**，就用缓存里的 m3u8 直接起播：
-            // 那条 WebView 链路（加载页面 → 页面播放器发 m3u8）实测 0.1~27 秒，
-            // 而缓存的地址是同一页面发出的、有效期往往还有几小时。
-            // 直连真的失败了会走 onPlaybackFailed → invalidate，下次回网页重新嗅探。
-            if (!chosen.isDirectHls) {
-                sniffedPlaylists.get(chosen.pageUrl, wallNowMs())?.let { hit ->
-                    _playerState.update {
-                        it.copy(
-                            resolving = false,
-                            selectedIndex = start,
-                            streamUrl = hit.m3u8Url,
-                            streamReferer = hit.referer,
-                            webFallbackUrl = null,
-                            // 与嗅探升级同语义：这条流失败时要退回**这个播放页**
-                            sniffedStream = true,
-                            failedSniffUrl = null,
-                        ).withError(null)
-                    }
-                    return@launch
-                }
-            }
+            // 2026-12-03：WebView 已移除，线路列表在数据层已全部过滤为直连线路
+            // （MatchRepository.loadSignals 里 filter { isDirectHls }），
+            // 所以这里不再有"网页线路/嗅探缓存捷径"分支。
+            // 候选顺序：用户选中的那条优先，其余未拉黑的直连线路依次兜底。
             val ordered = buildList {
-                if (chosen.isDirectHls) {
-                    if (chosenUsable) add(chosen)
-                    state.signals.forEachIndexed { i, s ->
-                        if (i != start && s.isDirectHls && !isSourceFailed(s.pageUrl)) add(s)
-                    }
+                if (chosenUsable) add(chosen)
+                state.signals.forEachIndexed { i, s ->
+                    if (i != start && !isSourceFailed(s.pageUrl)) add(s)
                 }
             }
 
-            // ⚠️ 故障切换有**次数上限**：
-            // 每条直连线路的解析代价是"最多 4 跳 + 最多 5 个候选"≈ 9 次请求，
-            // 全部扫一遍就是 9D 次。没有上限时：
-            //  - 15 秒看门狗每次触发都会重扫一遍 → 9D²
-            //  - 用户每点一次"重连"再扫一遍 → 9D × 点击次数
-            // 这些请求全打在源站上，是最容易触发限流的路径。
-            // 扫完一轮还不行就直接降级到网页承载（那条路不消耗解析请求）。
+            // ⚠️ 故障切换有**次数上限**：每条直连线路的解析代价约 9 次请求，
+            // 全部扫一遍就是 9D 次。没有上限时看门狗/用户重连会反复重扫打爆源站。
             val candidates = ordered.take(MAX_FALLBACK_CANDIDATES)
 
             // 解析过程中出的异常（畸形 m3u8 地址会让 OkHttp 抛 IllegalArgumentException）
@@ -1468,7 +1358,6 @@ class MainViewModel(
                             selectedIndex = if (idx >= 0) idx else it.selectedIndex,
                             streamUrl = resolved.m3u8Url,
                             streamReferer = resolved.referer,
-                            webFallbackUrl = null,
                         ).withError(
                             // 只有"选中的那条确实失败过"才提示切换；
                             // 否则用户会看到一条自己从没点过的线路被说成"不可用"
@@ -1483,127 +1372,27 @@ class MainViewModel(
                 }
             }
 
-            // 走 WebView 承载。注意区分三种情况：
-            //  - 解析抛了异常：告诉用户是解析失败（可能是源站改版）
-            //  - 本来就没有直连候选（JRS / 加密线路）：这是该线路的正常播放方式，不打扰用户
-            //  - 有直连候选但全部解析失败：才提示"直连不可用"
+            // 2026-12-03：所有直连候选都失败 —— WebView 已移除，直接落失败态。
+            // 复用"该赛事暂无可用线路"的失败文案与 playbackDead 语义。
             if (!isActive) return@launch
-            val hadDirectCandidates = ordered.isNotEmpty()
             _playerState.update {
                 it.copy(
                     resolving = false,
                     streamUrl = null,
                     streamReferer = null,
-                    // 兜底的网页承载对应的是"用户选中的那条"，
-                    // selectedIndex 必须跟着它走，
-                    // 否则"线路 N/M"显示的是另一条（playMatch 的默认线路可能不是第 0 条）
-                    selectedIndex = start,
-                    webFallbackUrl = chosen.pageUrl,
-                    sniffedStream = false,
-                    // ⚠️ 网页兜底**不算**彻底失败：源站播放器刚加载，
-                    // 它自己会去拉流、也可能报"网络错误"。
-                    // 那时 PlayerScreen 会通过 onPlaybackError 上报，才轮到 playbackDead=true。
-                    // 这里若急着置 true，会在网页还没加载完时就把小窗收掉/禁止自动小窗。
-                    playbackDead = false,
+                    playbackDead = true,
                     playbackSuspect = false,
-                    // 新线路/离开播放页：死胡同账从零开始（v1.2.26）。
                     deadEndHandled = false,
                 ).withError(
                     when {
                         resolveError != null -> "解析失败：${resolveError}"
-                        hadDirectCandidates -> "所有直连线路均不可用，已切换为内嵌播放"
-                        else -> null
+                        else -> "该赛事暂无可用线路"
                     },
                 )
             }
         }
     }
 
-    /**
-     * WebView 里源站 JS 解密后真正请求的 m3u8 被嗅探到。
-     *
-     * 立即升级成 ExoPlayer 直连：更稳（原生 HLS 自适应/秒开）、
-     * 画中画/全屏可用、且甩掉网页里的博彩广告浮层。
-     * 只保留 WebView 作为直连失败时的最终兜底。
-     */
-    fun onStreamSniffed(m3u8Url: String, referer: String?) {
-        // ⚠️ 页面又开始发流了 = 它没有停在"直连失败的死页"上：
-        // 立刻取消宽限计时（哪怕这次地址因防回环被忽略），否则 8 秒后会把
-        // 一条其实恢复了的线路判死并换走。
-        cancelSniffRecovery()
-        val state = _playerState.value
-        // 只处理"正在网页播放"时的嗅探；已经在直连播或正在解析就忽略
-        if (state.webFallbackUrl == null || state.streamUrl != null || state.resolving) return
-        // 同一个坏地址不重复升级（防回环）
-        if (m3u8Url == state.failedSniffUrl) return
-        // ⚠️ 同一播放页升级失败过就不再升级：
-        // m3u8 带时效签名，每轮嗅探到的地址都不同，
-        // 只挡"同一个 URL"挡不住 升级→直连失败→退回网页→再嗅探→再升级 的回环
-        // （每轮都销毁重建 WebView、重载源站页，画面闪黑、耗流量）
-        if (state.failedSniffPage != null && state.failedSniffPage == state.webFallbackUrl) return
-        // ⚠️ referer 归属校验（review/01-player.md P2-4）：
-        // 切网页线路时旧页面的在途请求可能晚到，把**旧线路**的流当成新线路升级，
-        // 界面显示线路 B、实际播的是已判失败的线路 A。
-        // WebSurface 侧已用 key(webFallbackUrl) 重建 WebView 兜住，
-        // 这里再加一道：嗅探到的流的 Referer 必须属于当前播放页，
-        // 否则忽略（拿不到 referer 时放行 —— 不能因为缺信息就丢掉真流）。
-        if (referer != null && !belongsToPage(referer, state.webFallbackUrl!!)) {
-            // ⚠️ U20：这里是 src/main 里最后一处裸 Log.w。文案是纯字面量、无泄漏风险，
-            // 但纪律要一致：`LoggingDisciplineTest` 只拦"，t"这种直传 throwable 的形态，
-            // 将来有人照着它把带签名的 URL 拼进第二参数，守卫拦不住。
-            safeLogWarn("MainViewModel", "忽略不属于当前播放页的嗅探结果（P2-4）")
-            return
-        }
-        _playerState.update {
-            it.copy(
-                streamUrl = m3u8Url,
-                streamReferer = referer ?: it.streamReferer,
-                webFallbackUrl = null,
-                sniffedStream = true,
-            ).withError(null)
-        }
-        // 记住"这个播放页能解出真流"：下次点开同一场直接起播，不再走 WebView 那条
-        // 0.1~27 秒的链路（见 [SniffedPlaylistCache]）。直连失败时会被 invalidate。
-        sniffedPlaylists.put(
-            pageUrl = state.webFallbackUrl!!,
-            m3u8Url = m3u8Url,
-            referer = referer,
-            nowWallMs = wallNowMs(),
-        )
-    }
-
-    /**
-     * 嗅探到的流的 Referer 是否属于当前播放页。
-     *
-     * 只比**注册域**（不是完整 URL）：播放页与 m3u8 常在同一站点的不同 host 上
-     * （列表页在 `jrszbt.com`、播放页在 `play.sportsteam*.com`），
-     * 比完整 URL 会把正常升级全部挡掉。
-     */
-    private fun belongsToPage(referer: String, pageUrl: String): Boolean {
-        fun host(u: String): String =
-            runCatching { java.net.URI(u).host.orEmpty() }.getOrDefault("").lowercase()
-        val refHost = host(referer)
-        val pageHost = host(pageUrl)
-        if (refHost.isEmpty() || pageHost.isEmpty()) return true // 解析不了就放行
-        return refHost == pageHost || refHost.endsWith("." + pageHost) || pageHost.endsWith("." + refHost)
-    }
-
-    /**
-     * 网页线路**疑似**播不出来（25 秒没嗅探到任何流）。
-     *
-     * ⚠️ 这是 P0-1 的核心分界：嗅探超时是**推断**，不是播放器报的事实，
-     * 所以这里只置 [PlayerUiState.playbackSuspect]，**不**置 `playbackDead`。
-     * 后果区别很大：
-     *  - 疑似：显示提示 + 停掉「按 Home 自动进小窗」，**不动已经在播的小窗**；
-     *  - 确认（[onPlaybackDead]）：才允许收掉小窗。
-     *
-     * 为什么必须这么分：至少三种正常在播的情况会嗅探不到流 ——
-     * 源站用 MSE/`blob:` 播放；m3u8 地址不带 `.m3u8` 字面量；弱网首帧超过 25 秒。
-     * 旧代码把它们一并判死，然后用 `finishAndRemoveTask()` 移除整个任务，
-     * 用户正在看的东西连同入口一起消失且找不回来。
-     *
-     * 不改线路、不重试：这条路本来就是最后的兜底。
-     */
     /**
      * 播放页的一次性提示（review/01-player.md P2-6）。
      *
@@ -1619,213 +1408,23 @@ class MainViewModel(
         _playerState.update { it.withError(message) }
     }
 
-    fun onPlaybackSuspect() {
-        val state = _playerState.value
-        // 已经在直连播了就不管：网页组件可能滞后于嗅探升级才回调
-        if (state.streamUrl != null) return
-
-        // 同一条线路只处理一次：播放器的疑似回调可能连发多次
-        if (state.playbackSuspect) return
-        _playerState.update { it.markPlaybackSuspect(true) }
-
-        // ⚠️ 线上黑屏修复（2026-10-29）：光置"疑似"会让用户对着黑屏干等。
-        //
-        // 源站首条线路（多数是 JRS）只能走 WebView，而它依赖的
-        // `document.write` 跨站脚本会被 chromium 拦截 → 永远嗅不到媒体 →
-        // 旧行为只是显示一句提示，**从不换线**，而同一场的 JRKAN 线路
-        // 明明可以静态解析出真 m3u8（已用真实播放页验证）。
-        // 现在按 [PlaybackAutoAdvance] 的判据换下一条，每条只试一次。
-        //
-        // 判据里 `hasDirectStream = false` 是**写死的**：上面那行
-        // `streamUrl != null` 已经提前返回，走到这里必然是"一条流都没有"。
-        advanceAfterNoSignal(state, "无信号")
-    }
-
-    /**
-     * 源站播放器**自己画出了错误面板**（2026-10-31「在这个页面点刷新没有反应」）。
-     *
-     * ## 现场
-     *
-     * 网页兜底播放时 xgplayer 报错，画一块「网络错误 / 请试试 刷新」。
-     * 点那个「刷新」**什么都不发生**：`retry()` 只是把**同一个** `config.url`
-     * 重新赋给 `<video>`，而那个地址已经失效（见 [WebPageDeadEndPolicy] 的注释）。
-     * 源站页面里也没有任何 `location.reload()`，所以它永远不会自己好。
-     *
-     * ## 与另外两条路径的区别
-     *
-     * | 回调 | 判据来源 | 处置 |
-     * |---|---|---|
-     * | [onPlaybackDead] | WebView 主框架真实加载失败（事实） | 可收小窗 |
-     * | [onPlaybackSuspect] | 嗅探超时（**推断**） | 只提示 + 换线 |
-     * | 本回调 | 页面 DOM 里的错误状态类（事实） | 换线（用户也可先点「重新加载」） |
-     *
-     * 走的是与"嗅探超时"同一套 [PlaybackAutoAdvance] 判据：每条线只试一次，
-     * 全部试完给一句可执行的提示，不会无限换线把源站打出限流。
-     */
-    fun onPageDeadEnd() {
-        val state = _playerState.value
-        // 已经在直连播了就不管（页面组件可能滞后于嗅探升级才回调）
-        if (state.streamUrl != null) return
-        // 同一条线路只处置一次：守卫只看**死胡同账**（v1.2.26）。
-        // 原来这里读 playbackSuspect —— 那是恢复条 1.5 秒就置位的**健康信号**（P18），
-        // 于是 9.5 秒自动换线与用户点「换线路」双双被吞掉。
-        // 两条判据各管各的：去重只认 deadEndHandled。
-        if (state.deadEndHandled) return
-        _playerState.update { it.markPlaybackSuspect(true).markDeadEndHandled() }
-        advanceAfterNoSignal(state, WebPageDeadEndPolicy.advanceNote())
-    }
-
-    /**
-     * 网页死胡同的**恢复条出现**时只上报"疑似"（P18，fix-player 的接线点）。
-     *
-     * ## 与 [onPageDeadEnd] / [onPlaybackSuspect] 的区别 —— 这里**绝不换线**
-     *
-     * `WebPageDeadEndPolicy` 探到错误后先给用户一条恢复条（约 1.5 秒出现），
-     * 到 9.5 秒才由 [onPageDeadEnd] 自动换线。这中间的**8 秒**里
-     * `playbackSuspect` 还是 false，于是用户按 Home 仍会进一块坏小窗
-     *（`PlaybackHealth.blocksAutoEnterPip` 只看这个标记）。
-     *
-     * ⚠️ **不能**复用 [onPlaybackSuspect]：它后面紧跟 `advanceAfterNoSignal(...)`，
-     * 复用会让恢复条与那 8 秒的选择窗口当场消失（用户还没看到恢复条就被换线）。
-     * 所以这里只做一个纯粹的标记写入：不换线、不提示、不改线路。
-     */
-    fun onDeadEndSuspectOnly() {
-        if (_playerState.value.playbackSuspect) return
-        _playerState.update { it.markPlaybackSuspect(true) }
-    }
-
-    /**
-     * 「这条线没有信号了」的统一处置：按 [PlaybackAutoAdvance] 判据换下一条 / 或给明确提示。
-     *
-     * @param note 拼进提示里的原因（"无信号" / "直连失败后网页也没有恢复"），
-     *   两种触发路径的文案必须能区分，否则用户不知道是嗅探超时还是直连挂了。
-     */
-    private fun advanceAfterNoSignal(state: PlayerUiState, note: String) {
-        when (
-            val decision = PlaybackAutoAdvance.decide(
-                signalCount = state.signals.size,
-                currentIndex = state.selectedIndex,
-                hasDirectStream = false,
-                suspect = true,
-                alreadyTried = autoTriedIndices,
-            )
-        ) {
-            is PlaybackAutoAdvance.Decision.Advance -> {
-                val current = state.selectedIndex
-                autoTriedIndices += current
-                // 记进失败账本：`play` 会跳过被拉黑的线路，避免又转回同一条死线
-                state.signals.getOrNull(current)?.let { failedSources.markFailed(it.pageUrl, nowMs()) }
-                _playerState.update {
-                    it.withError("线路 ${current + 1} $note，正在切换线路 ${decision.nextIndex + 1}")
-                }
-                selectSignal(decision.nextIndex)
-            }
-            PlaybackAutoAdvance.Decision.Exhausted -> {
-                _playerState.update {
-                    it.withError("所有线路都没有信号，请稍后重试或换一场")
-                }
-            }
-            PlaybackAutoAdvance.Decision.Wait -> Unit
-        }
-    }
-
-    /**
-     * 直连失败退回网页后开一个**有界**恢复计时（判据见 [SniffRecoveryPolicy]）。
-     *
-     * 到点时再读一次最新状态：只有"仍然没有流 + 还停在这个失败播放页 + 不在解析中"
-     * 才换线。期间页面重新发流（[onStreamSniffed]）、用户换线/返回（[play]/[back]）
-     * 都会取消这个计时。
-     */
-    private fun startSniffRecovery(failedPageUrl: String?) {
-        cancelSniffRecovery()
-        if (failedPageUrl == null) return
-        sniffRecoveryJob = viewModelScope.launch {
-            delay(SniffRecoveryPolicy.GRACE_MS)
-            val now = _playerState.value
-            if (SniffRecoveryPolicy.shouldAdvance(
-                    elapsedSinceRevertMs = SniffRecoveryPolicy.GRACE_MS,
-                    hasStream = now.streamUrl != null,
-                    stillOnFailedPage = now.webFallbackUrl == failedPageUrl,
-                    resolving = now.resolving,
-                )
-            ) {
-                advanceAfterNoSignal(now, SniffRecoveryPolicy.advanceNote())
-            }
-        }
-    }
-
-    /**
-     * 网页线路**确认**播不出来（播放页主框架加载失败，错误码经过筛选）。
-     *
-     * 页面都打不开，不可能有流 —— 这是 WebView 自己报的失败，属于**事实**，
-     * 因此允许置 [PlayerUiState.playbackDead]，上层据此关掉自动进小窗并收掉坏窗。
-     * 处置仍是可逆的：只 `finish()`，任务保留在最近任务里（见 MainActivity）。
-     *
-     * 不改线路、不重试：这条路本来就是最后的兜底，
-     * 用户要恢复就点"重连"或手动换线。
-     */
-    fun onPlaybackDead() {
-        val state = _playerState.value
-        // 已经在直连播了就不管：网页组件可能滞后于嗅探升级才回调
-        if (state.streamUrl != null) return
-        if (state.playbackDead) return
-        // 播放页主框架确认加载失败：这是"事实"，按现有设计不自动换线（用户手动重连/换线），
-        // 所以这条线的恢复计时也该停，别再叠加一次自动换线。
-        cancelSniffRecovery()
-        _playerState.update { it.markPlaybackDead(true).markPlaybackSuspect(false) }
-    }
-
     /**
      * ExoPlayer 播放失败：把当前线路拉黑后自动换下一条。
      * 全部失败时给出明确提示，而不是一直转圈。
+     *
+     * 2026-12-03：WebView 已移除，原来"嗅探升级的流失败 → 退回网页"的分支删除，
+     * 所有失败统一走直连故障切换（拉黑 + play 下一条；无线路剩则落失败态）。
      */
     fun onPlaybackFailed() {
         // 正在解析/切换时忽略重复上报（播放器错误回调可能连发多次）
         val state = _playerState.value
         if (state.resolving) return
-        // 嗅探升级的流失败：退回刚才还在播的 WebView，不拉黑线路、不再试同一地址
-        if (state.sniffedStream) {
-            val pageUrl = state.signals.getOrNull(state.selectedIndex)?.pageUrl
-            // ⚠️ 这份缓存必须立刻作废：它记的正是刚刚 404 的那条地址。
-            // 不作废的话，下次点开同一场会拿旧地址再失败一遍（"反复解析"）。
-            pageUrl?.let(sniffedPlaylists::invalidate)
-            _playerState.update {
-                it.copy(
-                    streamUrl = null,
-                    streamReferer = null,
-                    sniffedStream = false,
-                    failedSniffUrl = it.streamUrl,
-                    // 记下是**哪个播放页**升级失败的：
-                    // m3u8 每轮签名都不同，只记 URL 挡不住回环
-                    failedSniffPage = pageUrl ?: it.failedSniffPage,
-                    webFallbackUrl = pageUrl,
-                    // 退回网页后网页还在加载，不是"彻底死了"，也还没到"疑似"
-                    playbackDead = false,
-                    playbackSuspect = false,
-                    // 新线路/离开播放页：死胡同账从零开始（v1.2.26）。
-                    deadEndHandled = false,
-                    // ⚠️ 必须给用户一句提示：
-                    // 这里只 copy 不 withError 的话 errorId 不变，
-                    // 界面的 LaunchedEffect 不会重启 —— 用户只看到画面从直连变回网页，
-                    // 完全不知道发生了什么（实测：静默退回，没有任何提示）。
-                ).withError("直连播放失败，已退回网页播放")
-            }
-            // ⚠️ 2026-10-30：退回网页**不能就此一直等**。
-            // 实测：嗅探到的 m3u8 返回 404 → 退回网页 → 页面自己也画"网络错误"，
-            // 而同页已禁止再升级、页面又确实发过媒体请求（25s 嗅探看门狗不会触发）
-            // —— 界面永久停在源站的错误页，用户只能手动换线（实测挂了 5 分钟没动静）。
-            // 现在给一个有界宽限：期间页面重新发流会取消计时（见 onStreamSniffed），
-            // 否则 [SniffRecoveryPolicy.GRACE_MS] 后按"无信号"判据换下一条。
-            startSniffRecovery(pageUrl)
-            return
-        }
         state.signals.getOrNull(state.selectedIndex)?.let { failedSources.markFailed(it.pageUrl, nowMs()) }
         _playerState.update {
-            it.copy(streamUrl = null, streamReferer = null, webFallbackUrl = null)
+            it.copy(streamUrl = null, streamReferer = null)
         }
         // 还有别的线路要试：这轮是"故障切换"而不是"彻底失败"。
-        // 但若没有任何可直连线路剩下，play() 会走网页兜底 —— 那时也不算死。
-        // 真正的"彻底死了"由网页播放器自己的错误回调置上。
+        // 没有可直连线路剩下时 play() 会落"该赛事暂无可用线路"失败态。
         play(state.selectedIndex)
     }
 
@@ -1843,28 +1442,20 @@ class MainViewModel(
                 // 才落地并写 _detailState —— 界面已经离开详情页了，
                 // 却还在被一个早该结束的请求改状态。
                 detailJob?.cancel()
-                // 离开播放页：这条线的"直连失败恢复计时"必须停，
-                // 否则计时到点会去换一条用户已经不看的天。
-                cancelSniffRecovery()
                 // ⚠️ 回到**进入播放页之前**的路由，不是无条件回 DETAIL。
                 // 从列表「立即观看」直接播放时，回 DETAIL 会掉进
                 // 用户从未见过的详情页（要再按一次返回才到列表）。
                 // 来源与迁移判据都在 NavState 里（有单测）。
                 setNav(_nav.value.back())
-                // 播放态要清干净：直连地址、兜底地址、错误提示都不能留在状态里
+                // 播放态要清干净：直连地址、错误提示都不能留在状态里
                 // （错误提示原来只靠 UI 层的 route==PLAYER 条件遮住，是隐性不变量）
                 _playerState.update {
                     it.copy(
                         streamUrl = null,
                         streamReferer = null,
-                        webFallbackUrl = null,
                         resolving = false,
-                        sniffedStream = false,
-                        failedSniffUrl = null,
-                        failedSniffPage = null,
                         playbackDead = false,
                         playbackSuspect = false,
-                        // 离开播放页：死胡同账清零（v1.2.26）。
                         deadEndHandled = false,
                     ).withError(null)
                 }

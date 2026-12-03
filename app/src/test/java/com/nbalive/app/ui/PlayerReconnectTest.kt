@@ -29,23 +29,9 @@ import org.junit.Test
  * ## 现场与根因
  *
  * 播放页底栏那个刷新图标走 [MainViewModel.reconnect]，它只是再调一次 `play(selectedIndex)`。
- * 而 `play()` 在**网页承载**的两条分支上，两次状态写入之间没有任何挂起点：
- *
- *  - 嗅探缓存命中：先把 `streamUrl` 写成 null，同一轮里又写回**逐字相同**的缓存地址；
- *  - 缓存未命中：先把 `webFallbackUrl` 写成 null，同一轮里又写回**同一个播放页**。
- *
- * StateFlow / Compose 快照会把「变了又变回来」合并掉，界面观察不到中间态，于是：
- *  - [LineSwitchPolicy] 看到地址没变 → Ignore（不 setMediaItem、不 prepare）；
- *  - `WebSurface` 的 `navigationTag` 没变 → 不调 loadUrl，WebView 原样待着。
- *
- * 用户点下去**什么都没发生**。
- *
- * ## 为什么是「有时候」
- *
- * 只有**静态直连线路**那条分支中间真的有挂起点（`resolveStream` 是 suspend），
- * 界面会看到 `streamUrl` 先变 null、播放器释放再重建。实测（雷电 / Android 14）：
- * ExoPlayerImpl Release → m3u8 OK → ExoPlayerImpl Init —— 那条路径重连有效。
- * 其余（JRS / JRKAN 加密线路、嗅探升级后的线路）全部空转。
+ * 重新解析出的 m3u8 地址可能逐字不变（签名在有效期内复用），
+ * 而 StateFlow / Compose 快照会把「变了又变回来」合并掉，界面观察不到中间态 ——
+ * [LineSwitchPolicy] 看到地址没变就 Ignore，用户点了刷新什么都没发生。
  *
  * ## 修复形态
  *
@@ -122,56 +108,7 @@ class PlayerReconnectTest {
         )
     }
 
-    @Test
-    fun `嗅探缓存命中时重连不换地址但必须换意图序号`() = vmTest {
-        // 「有时候」里最常见的一支：看一会儿、卡住、点刷新。
-        // 此时签名没过期，复用同一条地址是**对的**；空转的是「没有任何东西被重新装载」。
-        val watching = match("watching")
-        val vm = vmWith(watching, WEB_PAGE)
-        settle()
-        vm.playMatch(watching)
-        waitForLoadSignals(vm)
-        settle()
 
-        vm.onStreamSniffed(CACHED_M3U8, WEB_PAGE)
-        settle()
-        assertEquals(CACHED_M3U8, vm.playerState.value.streamUrl)
-
-        val before = vm.playerState.value.reconnectNonce
-        vm.reconnect()
-        settle()
-        assertEquals("签名没过期就该复用同一条地址（不换地址不是 bug）", CACHED_M3U8, vm.playerState.value.streamUrl)
-        assertNotEquals(
-            "地址没变也必须让界面知道「用户要求重连了」，否则这次点击是空转",
-            before,
-            vm.playerState.value.reconnectNonce,
-        )
-    }
-
-    @Test
-    fun `重连不许把嗅探回环的封禁清掉`() = vmTest {
-        // 既有纪律（MainViewModelTest「重连不会重放嗅探回环」）与本修复必须共存：
-        // 加意图序号不许顺手把 failedSniffPage 清了 —— 那等于每次点击都重放整条页面链。
-        val watching = match("watching")
-        val vm = vmWith(watching, WEB_PAGE)
-        settle()
-        vm.playMatch(watching)
-        waitForLoadSignals(vm)
-        settle()
-
-        vm.onStreamSniffed(CACHED_M3U8, WEB_PAGE)
-        vm.onPlaybackFailed()
-        settle()
-        assertEquals(WEB_PAGE, vm.playerState.value.failedSniffPage)
-
-        vm.reconnect()
-        settle()
-        assertEquals(
-            "重连产生了新意图，但不能因此解除嗅探封禁",
-            WEB_PAGE,
-            vm.playerState.value.failedSniffPage,
-        )
-    }
 
     @Test
     fun `线路列表为空时重连必须重新拉线路而不是静默返回`() = vmTest {
@@ -233,12 +170,13 @@ class PlayerReconnectTest {
         val code = GuardSourceScan.stripNonCode(screen)
 
         // 参数声明在**签名**里，而 functionBody 只截花括号内的函数体 —— 想钉签名必须打在全文上。
-        // 三处：PlayerScreen（从 VM 收）/ VideoSurface / WebSurface。
+        // 两处：PlayerScreen（从 VM 收）/ VideoSurface。
+        // 2026-12-03：WebSurface 随 WebView 移除，原来是三处签名。
         val paramDecls = Regex("""reconnectNonce\s*:\s*Long""").findAll(code).count()
         assertTrue(
-            "reconnectNonce 参数必须同时出现在 PlayerScreen / VideoSurface / WebSurface 三个签名里，" +
+            "reconnectNonce 参数必须同时出现在 PlayerScreen / VideoSurface 两个签名里，" +
                 "实际命中 $paramDecls 处（少一处就是链路中间断了）",
-            paramDecls >= 3,
+            paramDecls >= 2,
         )
 
         val video = GuardSourceScan.functionBody(screen, "fun VideoSurface(")
@@ -275,28 +213,8 @@ class PlayerReconnectTest {
             watchdogKeys >= 2,
         )
 
-        val web = GuardSourceScan.functionBody(screen, "fun WebSurface(")
-        // ⚠️ navigationTag 的判据必须打在 **stripComments** 上，不能打在 functionBody 上：
-        // functionBody 内部走 stripNonCode，会把字符串字面量的内容换成空格 ——
-        // 而 reconnectNonce 恰好就写在那个模板串里，剔掉之后断言恒假（实测红）。
-        // stripComments 只剔注释、保留字面量，于是"注释里提一句"仍不算数。
-        val webCode = GuardSourceScan.stripComments(screen)
-        assertTrue(
-            "navigationTag 这个表达式本身必须含 reconnectNonce —— 网页线路重连全靠它才会真的 loadUrl。" +
-                "只断言「函数体里含 reconnectNonce」是假判据：effect key 里也有它，" +
-                "把 tag 里的删掉实测仍全绿（变异实验 M6）。",
-            Regex("""navigationTag\s*=\s*"[^"]*reconnectNonce""").containsMatchIn(webCode),
-        )
-        assertTrue(
-            "壳页解析 effect 的 key 必须带 reconnectNonce —— " +
-                "否则重连只是用同一个 encodedStr 再导航一次（H6 那个老问题会回来）",
-            Regex("""LaunchedEffect\(\s*url\s*,\s*reloadSeq\s*,\s*reconnectNonce\s*\)""").containsMatchIn(web),
-        )
-        assertTrue(
-            "死胡同探测循环的 key 必须带 reconnectNonce：重连就是一次新导航，" +
-                "pageErrorAt / cleanProbes 必须回到「重新开始」的基准",
-            Regex("""LaunchedEffect\(\s*url\s*,\s*targetUrl\s*,\s*reconnectNonce\s*\)""").containsMatchIn(web),
-        )
+        // 2026-12-03：WebSurface 随 WebView 移除，其 navigationTag / 壳页解析 /
+        // 死胡同探测的 reconnectNonce 接线判据一并删除。
 
         val app = TestPaths.productionFile("NbaLiveApp.kt").readText()
         assertTrue(

@@ -1171,17 +1171,10 @@ class MatchRepository(
             expandJrkanPlayPage(source, "${match.id}-jr$index", fetch)
         }
         val jrkanSignals = jrkanExpansions.flatMap { it.channels }
-        // 展开失败时退回列表页给的播放页，至少还能用 WebView 打开。
-        //
-        // ⚠️ 但只要**有一个播放页真的取到了正文**，就不退回：那说明源站把线路给了我们，
-        // 过滤后为空就是"这一场只剩主播线路"（用户要求过滤掉）。
-        // 而入口页（`/play/steam<id>.html`）会自动选中它自己的第一条 —— 正是主播线路，
-        // 退回入口页等于把刚过滤掉的内容又播回来（见 `ChannelAdmission` 的 KDoc）。
-        val jrkanFinal = if (jrkanSignals.isEmpty() && jrkanExpansions.none { it.pageFetched }) {
-            jrkanSources
-        } else {
-            jrkanSignals
-        }
+        // 2026-12-03：产品决定彻底去掉 WebView 播放，只保留直连 m3u8。
+        // 原来"展开失败退回列表页播放页（至少还能用 WebView 打开）"的回退已删除 ——
+        // 那条回退给的是网页入口页，去掉 WebView 后它毫无用处，只会让线路列表里
+        // 出现点开即"暂无可用线路"的假线路。展开失败就是没有 JRKAN 线路。
 
         // xxzb5：列表页只给一个线路接口入口（/progress），线路要现取（结构与 JRKAN 同构）。
         // ⚠️ 每个入口给不同的 id 前缀序号（与 jrkanExpansions 同一纪律）：
@@ -1202,7 +1195,11 @@ class MatchRepository(
         // 线路去重同样按**等价键**（`LineEquivalence`）而不是整串 URL：
         // xxzb5 的裸 m3u8 与 JRS/JRKAN 的云直播线路里，同一份清单会以不同拼法出现，
         // 不在这里收敛的话，播放页会列出几条名字不同、点开是同一个上游的线路。
-        val deduped = LineEquivalence.distinctByLine(jrsSignals + jrkanFinal + xxzb5Signals)
+        // 2026-12-03：只保留能静态解析成直连 m3u8 的线路（WebView 已移除）。
+        // JRS/JRKAN 的网页播放页在这里被全部剔除；xxzb5 的裸 m3u8 与代理壳保留。
+        // 过滤后的比赛点进去落"该赛事暂无可用线路"失败态（用户已确认接受）。
+        val deduped = LineEquivalence.distinctByLine(jrsSignals + jrkanSignals + xxzb5Signals)
+            .filter { it.isDirectHls }
             .mapIndexed { index, s -> s.copy(id = "${s.id}#$index") }
 
         Detail(deduped, correction)

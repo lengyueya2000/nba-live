@@ -143,10 +143,8 @@ class GuardHygieneTest {
             scanForAssumeFamily(cleanSample).isEmpty(),
         )
 
-        // ⚠️ B14（review/optimization-review.md）：这里**收编**了原来 7 个文件里各写一份的
-        // 同名自检 —— NewFeaturesTest / PipExitWiringTest / PlayerLoadingHintPolicyTest /
-        // SniffRecoveryPolicyTest / SourceToggleTest / WebPageDeadEndPolicyTest /
-        // PlayerPageResolverTest 的 `自检 注释与字符串里的调用不算接线` 已删除。
+        // ⚠️ B14（review/optimization-review.md）：这里**收编**了原来多个文件里各写一份的
+        // 同名自检（各守卫文件里的 `自检 注释与字符串里的调用不算接线` 已删除）。
         // 它们验证的是**同一件事**：「本地判据先剔了注释与字符串」。本仓库的判据都建立在
         // 共享的 [GuardSourceScan.stripNonCode] / [GuardSourceScan.functionBody] 上，
         // 所以直接测这两个共享函数就是**超集**：实现漂移时只在这里红一次（原来会在 7 处各红一次，
@@ -271,7 +269,6 @@ class GuardHygieneTest {
             "SourceZoneDisciplineTest.kt",
             "SourceEndpointsWiringTest.kt",
             "CleartextPolicyTest.kt",
-            "WebViewFileAccessTest.kt",
             "ListNoticePolicyTest.kt",
             "MatchListContrastDisciplineTest.kt",
             "DeadCodeWiringGuardTest.kt",

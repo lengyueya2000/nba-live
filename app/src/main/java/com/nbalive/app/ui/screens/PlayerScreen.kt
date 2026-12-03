@@ -36,7 +36,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import androidx.compose.foundation.background
@@ -47,7 +46,6 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -118,23 +116,15 @@ import com.nbalive.app.ui.AudioFocusPolicy
 import com.nbalive.app.ui.CardSemantics
 import com.nbalive.app.ui.PipState
 import com.nbalive.app.ui.PlayerClock
-import com.nbalive.app.ui.WebSniffState
 import com.nbalive.app.ui.PlayerControls
 import com.nbalive.app.ui.ReplayHistoryPolicy
 import com.nbalive.app.ui.SeekGesturePolicy
-import com.nbalive.app.ui.PlaybackHealth
-import com.nbalive.app.ui.PlayerLoadingHintPolicy
 import com.nbalive.app.ui.StalledPlayback
 import com.nbalive.app.ui.hhmm
 import com.nbalive.app.ui.ManualPipDecision
 import com.nbalive.app.ui.ManualPipPolicy
 import com.nbalive.app.ui.SystemBarsPolicy
 import com.nbalive.app.ui.PipAspectReset
-import com.nbalive.app.ui.WebMediaPauseScript
-import com.nbalive.app.ui.WebNavigationPolicy
-import com.nbalive.app.ui.WebErrorProbeScript
-import com.nbalive.app.ui.WebPageDeadEndPolicy
-import com.nbalive.app.ui.WebSniffWatchdog
 import com.nbalive.app.ui.PlayerLock
 import com.nbalive.app.ui.components.LeagueChip
 import com.nbalive.app.ui.components.StatusChip
@@ -161,7 +151,6 @@ fun PlayerScreen(
     resolving: Boolean,
     streamUrl: String?,
     streamReferer: String?,
-    webFallbackUrl: String?,
     errorMessage: String?,
     onSignalSelected: (Int) -> Unit,
     otherMatches: List<Match>,
@@ -169,45 +158,6 @@ fun PlayerScreen(
     /** Modifier 必须是第一个可选参数（Compose API 规范） */
     modifier: Modifier = Modifier,
     onPlaybackError: () -> Unit = {},
-    /**
-     * 网页线路**确认**播不出来（播放页主框架真实加载失败，错误码已筛选）。
-     *
-     * 上层据此关掉「按 Home 自动进小窗」并收掉已存在的小窗（可逆处置）。
-     */
-    onPlaybackDead: () -> Unit = {},
-    /**
-     * 网页线路**疑似**播不出来（页面加载完成后 15 秒没看到任何媒体请求）。
-     *
-     * ⚠️ 与 [onPlaybackDead] 分开是因为判据性质不同（P0-1）：
-     * 这条是**推断**，只用于显示提示 + 停自动进小窗，**不允许**收窗或关任务。
-     */
-    onPlaybackSuspect: () -> Unit = {},
-    /**
-     * 页面里检测到源站播放器**自己的错误面板**（xgplayer 的 `xgplayer-is-error`）。
-     *
-     * 与 [onPlaybackDead]/[onPlaybackSuspect] 的区别：这条是页面 DOM 里的**事实**
-     * （播放器自己设的状态类），不是我们推断的"嗅探不到"。
-     * 判据见 [com.nbalive.app.ui.WebPageDeadEndPolicy]。
-     */
-    onPageDeadEnd: () -> Unit = {},
-    /**
-     * 死胡同**恢复条出现**的那一刻上报一次"疑似"（P18，复核修正版）。
-     *
-     * ⚠️ 与 [onPlaybackSuspect]/[onPageDeadEnd] 都不同，必须接到一个
-     * **只置疑似标记、不换线**的入口：
-     *  - `onPlaybackSuspect` 在 `MainViewModel` 里置标记之后紧接着
-     *    `advanceAfterNoSignal(...)`（`MainViewModel.kt:1242-1254`）→ 1.5 秒就换线，
-     *    会把恢复条与用户的 8 秒选择窗口一起抹掉；
-     *  - `onPageDeadEnd` 是 9.5 秒后的处置，太晚 —— 中间那 8 秒里
-     *    `playbackSuspect` 仍是 false，按 Home 会进一块坏小窗。
-     *
-     * 用途只有一句：让上层（`NbaLiveApp` 的 `playingNow` 判据）在这 8 秒里也停掉
-     * 「按 Home 自动进小窗」。⛔ 默认空实现 = 本项行为与改动前一致（接线由 Lead 协调）。
-     */
-    onDeadEndSuspect: () -> Unit = {},
-    onStreamSniffed: (String, String?) -> Unit = { _, _ -> },
-    /** 嗅探升级失败退回网页：不再弹"暂无信号"提示 */
-    sniffFailed: Boolean = false,
     aspectMode: AspectMode = AspectMode.FIT,
     onAspectChange: (AspectMode) -> Unit = {},
     /** 重连：重新解析当前线路（直播地址带时效签名，过期后需要换新地址） */
@@ -215,9 +165,9 @@ fun PlayerScreen(
     /**
      * 「用户要求重连」的意图序号（根因见 [com.nbalive.app.ui.PlayerUiState.reconnectNonce]）。
      *
-     * ⚠️ 必须一路传到 VideoSurface / WebSurface：重连时地址常常**逐字不变**
-     * （嗅探缓存命中，或网页线路本来就是同一个播放页），
-     * 界面只看地址就判定"没变化"，于是用户点了刷新、什么都不发生。
+     * ⚠️ 必须一路传到 VideoSurface：重连时地址常常**逐字不变**
+     * （直播 m3u8 签名还在有效期内），界面只看地址就判定"没变化"，
+     * 于是用户点了刷新、什么都不发生。
      */
     reconnectNonce: Long = 0L,
     /** 正在直播的其他场次（"同时在播"面板数据源） */
@@ -241,14 +191,6 @@ fun PlayerScreen(
      * 点按钮的用户明确表达了意图，不给反馈他会以为按钮坏了。
      */
     onPipBlocked: (String) -> Unit = {},
-    /**
-     * 疑似无信号：嗅探超时这类**推断**结果给用户的一句提示（review/01-player.md:41）。
-     *
-     * ⚠️ 判据由调用方用 `PlaybackHealth.showsSuspectHint(level)` 算好传进来，
-     * 本文件**不许**再自己判一次等级 —— 判据两份实现是 P0-1 那轮踩过的坑。
-     * 与 [onPlaybackDead] 的区别：这只是提示，**绝不**收窗、绝不关任务。
-     */
-    suspectHint: Boolean = false,
     /**
      * 锁定（防误触）：浮层全隐藏、手势停用。
      * 解锁入口唯一 —— 右侧中间的锁按钮（见 [onToggleLock]）。
@@ -395,18 +337,6 @@ fun PlayerScreen(
         panelWasOpen = panelOpen
     }
 
-    // ---------- 死胡同恢复条的显示内容（P1 真机回归修复，2026-11-01） ----------
-    // ⚠️ 状态在这里，**渲染也必须在手势层之后**：
-    // 恢复条原来画在 `WebSurface` 内部 —— 而手势层是 `Modifier.fillMaxSize()` 的
-    // **后置兄弟**，命中测试先落进手势层那棵子树，于是用户点「重新加载 / 换线路」
-    // **完全没有反应**（雷电模拟器实测：连点三次、`input keyevent BACK` 正常，
-    // 而 CDP 里 URL 6 秒都没变、也没有任何导航日志）。
-    // 现在由 WebSurface 上报"该不该显示 + 文案"，渲染挪到与顶栏/底栏同级的浮层区。
-    var webDeadEndBar by remember(webFallbackUrl) { mutableStateOf<WebDeadEndBar?>(null) }
-    // 「重新加载」用**计数**而不是布尔事件：与 PipState.expandRequests 同一取舍 ——
-    // 布尔事件在重组合并时可能被吞掉，计数只增不减，永远不会丢。
-    var webDeadEndReloadRequests by remember(webFallbackUrl) { mutableIntStateOf(0) }
-
     // 滚动状态必须**无条件** remember（v1.2.26）：
     // 原来写成 `.then(if (videoOnly) Modifier else Modifier.verticalScroll(rememberScrollState()))`
     // —— remember 落在条件分支里，进出全屏/小窗时那条槽位消失又重建，
@@ -448,66 +378,6 @@ fun PlayerScreen(
                     initialSeekMs = if (isVod) initialSeekMs else 0L,
                     onReplayProgress = onReplayProgress,
                 )
-                webFallbackUrl != null -> {
-                    // ⚠️ 网页兜底全屏时，WebView **不能铺满整个容器**。
-                    //
-                    // 实测复现（20:9 屏幕 2400x1080 全屏）：底部源站比分条消失。
-                    // 同一场比赛在 16:9 屏幕（1280x720）上比分条可见 ——
-                    // 因为真机屏幕比视频源（16:9）细长得多，
-                    // WebView 里的 xgplayer 把 16:9 画面**放大铺满** 20:9 容器，
-                    // 上下各裁掉一截，底部的比分条正好被裁没。
-                    //
-                    // 直连路径没这个问题：PlayerView.resizeMode = FIT 会保持
-                    // 16:9 加黑边。网页路径得自己算。
-                    //
-                    // 修法：给 WebView 一个 16:9 的区域（居中、上下留黑边），
-                    // 画面完整不裁切，比分条留在画面里。
-                    BoxWithConstraints(Modifier.fillMaxSize()) {
-                        val targetSize = if (videoOnly) {
-                            PlayerControls.webViewSizeForAspect(
-                                containerWidth = constraints.maxWidth,
-                                containerHeight = constraints.maxHeight,
-                                aspectRatio = 16f / 9f,
-                            )
-                        } else {
-                            null
-                        }
-                        Box(
-                            modifier = if (targetSize != null) {
-                                with(LocalDensity.current) {
-                                    Modifier
-                                        .width(targetSize.width.toDp())
-                                        .height(targetSize.height.toDp())
-                                }.align(Alignment.Center)
-                            } else {
-                                Modifier.fillMaxSize()
-                            },
-                        ) {
-                            // ⚠️ key(webFallbackUrl) 是必须的（review/01-player.md P2-4）：
-                            // 换网页线路时如果复用同一个 WebView，旧页面**在途的嗅探回调**
-                            // 仍会打到 onStreamSniffed —— 界面显示线路 B，
-                            // 实际升级去播的却是线路 A 的流（而 A 已被判失败）。
-                            // 加 key 让切换线路时销毁重建，旧页面的回调随 WebView 一起作废。
-                            // （直连路径早就有 key(streamUrl, streamReferer)，这里补齐。）
-                            key(webFallbackUrl) {
-                                WebSurface(
-                                    url = webFallbackUrl,
-                                    onStreamFound = onStreamSniffed,
-                                    suppressHint = sniffFailed,
-                                    onPlaybackDead = onPlaybackDead,
-                                    onPlaybackSuspect = onPlaybackSuspect,
-                                    onPageDeadEnd = onPageDeadEnd,
-                                    onDeadEndSuspect = onDeadEndSuspect,
-                                    // P1 真机回归修复：恢复条的内容上报 + 重载请求下传，
-                                    // 渲染在**手势层之后**的浮层区（见 PlayerDeadEndBar）
-                                    onDeadEndBarChanged = { webDeadEndBar = it },
-                                    reloadRequest = webDeadEndReloadRequests,
-                                    reconnectNonce = reconnectNonce,
-                                )
-                            }
-                        }
-                    }
-                }
                 else -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         if (resolving) {
@@ -539,39 +409,12 @@ fun PlayerScreen(
                 }
             }
 
-            // 网页兜底加载期间的非阻塞提示（2026-10-30 感知优化）：
-            // 实测源站播放页要加载 0.1~27 秒，这期间界面是纯黑 —— 用户看不到任何
-            // "App 在工作"的信号，观感就是"点开就卡死"。判据见 PlayerLoadingHintPolicy。
-            // ⚠️ 只叠一行文字、不加 clickable：不能挡住 WebView（单击要透传给源站播放器）。
-            //
-            // ⚠️ P7 完整版（2026-11-01）：**整块搬进 `PlayerLoadingHint`** ——
-            // 250ms 的 ticker 连同它的读取点都收进那个 composable 自己的作用域，
-            // 于是它只让**那一小块**重组，不再每 250ms 失效本函数体内这块 content lambda
-            //（含"其他直播"的过滤与列表分配），而这段时间正是 chromium 与源站 JS
-            // 最吃 CPU 的时候。本函数体里只剩一次调用，也不再出现 ticker 的
-            // `LaunchedEffect` / `delay(`。
-            // 判据：`PlayerLoadingHintPolicyTest.PlayerScreen 只许调用加载提示组件` 与
-            // `PlayerFixTest.P7 ...`（两条都锚在调用形状上）。
-            webFallbackUrl?.let { page ->
-                PlayerLoadingHint(
-                    page = page,
-                    hasStream = streamUrl != null,
-                    hasErrorMessage = errorMessage != null,
-                    inPip = inPip,
-                    clock = clock,
-                )
-            }
-
             // 手势层（必须压在视频之上、**后声明的浮层按钮之下**）：
             //  - 左半屏上下滑调亮度，右半屏上下滑调音量
-            //  - 全屏时单击画面显示/隐藏浮层（直连与网页两条路径一致）
-            //  - 网页线路只在**发生垂直拖动**时才消费事件，
-            //    单击依旧透传给源站播放器（否则网页线路根本没法调亮度音量）
+            //  - 全屏时单击画面显示/隐藏浮层
             //
-            // ⚠️ "按钮之下"只对**在本层之后声明的**浮层成立（顶栏/底栏/选择面板都满足）。
-            // 画在**更早的兄弟子树**里（例如原来在 `WebSurface` 内部）的按钮拿不到点击 ——
-            // 命中测试先落进本层这棵 `fillMaxSize()` 的子树。
-            // 这正是 P1 真机回归的根因，见下面「死胡同恢复条」那段。
+            // ⚠️ "按钮之下"只对**在本层之后声明的**浮层成立（顶栏/底栏/选择面板都满足）：
+            // 画在更早兄弟子树里的按钮会被本层 `fillMaxSize()` 抢先命中。
             //
             // ⚠️ 判定全部收敛到 PlayerLock.gestureConfig（P2-9）：
             //    以前 enabled/tapOnly/onTap 的分流写死在这里的组合表达式里，
@@ -641,33 +484,6 @@ fun PlayerScreen(
                 }
             }
 
-            // ---------- 死胡同恢复条（P1 真机回归修复） ----------
-            // ⚠️ **必须声明在手势层之后**（与顶栏/底栏同级）：
-            // 手势层是 `Modifier.fillMaxSize()` 的兄弟，命中测试先于更早的兄弟子树；
-            // 恢复条以前画在 `WebSurface` 内部（手势层之前的子树）→ 两个按钮点不动。
-            // 判据：`PlayerFixTest.P1真机回归 恢复条必须渲染在手势层之后 否则按钮点不动`
-            // （源码下标断言，搬回 WebSurface 内部就红）。
-            // 只在网页线路还挂着、且还没升级成直连时渲染（与上面 `when` 的分支条件一致）。
-            if (streamUrl == null && webFallbackUrl != null) {
-                webDeadEndBar?.let { bar ->
-                    PlayerDeadEndBar(
-                        bar = bar,
-                        onReload = {
-                            // 先收起，再把"重新加载"当**计数式请求**交给 WebSurface ——
-                            // 真正的导航逻辑（targetUrl / reloadSeq / pageErrorAt）只有它知道。
-                            webDeadEndBar = null
-                            webDeadEndReloadRequests++
-                        },
-                        onSwitchLine = {
-                            webDeadEndBar = null
-                            // 与旧实现同一个出口：换线路仍走上层的自动换线判据
-                            //（WebPageDeadEndPolicy.shouldAutoAdvance 那条 9.5 秒兜底不变）
-                            onPageDeadEnd()
-                        },
-                    )
-                }
-            }
-
             // 视频区顶部浮层：**只留实时时钟**。
             // 原来这里还画"直播中/未开赛"+联赛名（左上的 NBA 药丸），
             // 那两枚信息在播放页里没有决策价值，反而挡住画面左上角，
@@ -687,10 +503,7 @@ fun PlayerScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     PlayerClock()
-                    // 画质：直连路径拿真实宽高（最准）。
-                    // 网页路径只能从**嗅探到的 m3u8** 里抠 —— webFallbackUrl 是
-                    // 源站的播放页地址（`?id=720` 这种），拿它解析会把线路 id
-                    // 误当成画质，显示一个错误的档位。
+                    // 画质：真实宽高最准；宽高未就绪时从 m3u8 地址兜底。
                     PlayerQualityPill(
                         label = videoHandle.qualityLabel
                             ?: streamUrl?.let { VideoResolution.fromStreamUrl(it) },
@@ -725,7 +538,7 @@ fun PlayerScreen(
                             // 但手动必须给提示，否则用户以为按钮坏了。
                             when (val decision = ManualPipPolicy.decide(
                                 isPlayerRoute = true,
-                                hasStream = streamUrl != null || webFallbackUrl != null,
+                                hasStream = streamUrl != null,
                             )) {
                                 ManualPipDecision.Allow -> onEnterPip()
                                 is ManualPipDecision.Blocked ->
@@ -867,8 +680,6 @@ fun PlayerScreen(
                     inPip = inPip,
                     controlsVisible = controlsVisible,
                     locked = locked,
-                    streamUrl = streamUrl,
-                    webFallbackUrl = webFallbackUrl,
                 )
             ) {
                 Box(
@@ -991,10 +802,10 @@ fun PlayerScreen(
             )
         }
 
-        // ---------- 故障切换 / 错误提示 + 疑似无信号提示 ----------
-        // P8：拆成 PlayerNoticeCards（纯搬运；"有确认错误时错误卡优先、两张卡不叠加"
-        // 的优先级判据不变，见它内部的 `if (suspectHint && errorMessage == null)`）。
-        PlayerNoticeCards(errorMessage = errorMessage, suspectHint = suspectHint)
+        // ---------- 故障切换 / 错误提示 ----------
+        // P8：拆成 PlayerNoticeCards（2026-12-03 移除 WebView 后只剩确认错误卡，
+        // 嗅探超时的"疑似无信号"提示随 WebView 一起移除）。
+        PlayerNoticeCards(errorMessage = errorMessage)
 
         // ---------- 其他直播 ----------
         // P8：拆成 PlayerOtherLiveSection；过滤/裁剪在它内部 remember（P7）
@@ -1203,15 +1014,11 @@ private fun PlayerSignalStrip(
 }
 
 /**
- * 错误卡 + 疑似无信号卡（P8 拆出来的第三块）。
- *
- * ⚠️ 两张卡的优先级判据必须留在这里、并且保持逐字形状：
- * `if (suspectHint && errorMessage == null)` ——
- * `review/01-player.md:41`、`PlayerHealthWiringTest` 都锚在这个条件上
- * （有确认错误时错误卡优先，两张卡不叠加；嗅探超时只是**推断**，绝不收窗/关任务）。
+ * 错误卡（P8 拆出来的第三块）。2026-12-03 移除 WebView 后只剩确认错误卡，
+ * 嗅探超时的"疑似无信号"提示随 WebView 一起移除。
  */
 @Composable
-private fun PlayerNoticeCards(errorMessage: String?, suspectHint: Boolean) {
+private fun PlayerNoticeCards(errorMessage: String?) {
     // ---------- 故障切换 / 错误提示 ----------
     if (errorMessage != null) {
         Row(
@@ -1245,178 +1052,6 @@ private fun PlayerNoticeCards(errorMessage: String?, suspectHint: Boolean) {
         }
     }
 
-    // ---------- 疑似无信号（推断）提示 ----------
-    // ⚠️ 有意与错误卡分开（P0-1）：嗅探超时只是**推断** —— 既不能收小窗、
-    // 也不能关任务，但**必须让用户看见**。否则现象是"页面加载完、15 秒过去，
-    // 界面毫无反应"，用户只能干等（review/01-player.md:41 明确要求"用于显示提示"；
-    // 旧代码只实现了后半"停自动进小窗"，提示从未接线 = 审计 B2 的假安全感）。
-    // 有确认错误（errorMessage）时错误卡优先，两张卡不叠加。
-    if (suspectHint && errorMessage == null) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = Space.lg)
-                .padding(top = Space.md)
-                .clip(RoundedCornerShape(Radius.card))
-                .background(MaterialTheme.colorScheme.secondary.copy(alpha = 0.12f))
-                .border(
-                    1.dp,
-                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f),
-                    RoundedCornerShape(Radius.card),
-                )
-                .padding(Space.md),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                Icons.Filled.Warning,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-                tint = MaterialTheme.colorScheme.secondary,
-            )
-            Spacer(Modifier.width(Space.sm))
-            Text(
-                text = "疑似无信号，可换线路试试",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.secondary,
-                modifier = Modifier.weight(1f),
-            )
-        }
-    }
-}
-
-/**
- * 网页兜底加载期间的非阻塞提示（P7 完整版，2026-11-01）。
- *
- * ## 为什么要独立成一个 composable（而不是留在 `fun PlayerScreen(` 里）
- *
- * Compose 的失效范围是**读取状态的那个 restart 作用域**。原来 ticker 每 250ms 写一次
- * `sinceLoadMs`，而读取点就在同一块 content lambda 里 → **整块 lambda**
- *（含"其他直播"的 `filter` + `take(4)` 的列表分配）每 250ms 失效一次。
- * 网页加载的 0.1~27 秒恰恰是 chromium 与源站播放器 JS 最吃 CPU/带宽的时候，
- * 主线程重组会和 WebView 抢帧（review/opt/player.md 第 7 条）。
- *
- * 搬进来之后：
- *  - ticker（`LaunchedEffect` + `delay(250)`）与 `sinceLoadMs` 都只活在本 composable 内，
- *    写入只让**本 composable**失效；
- *  - 判据仍下沉在 `derivedStateOf`：250ms 的写入只让那个布尔变脏，
- *    且只在"该显示 / 不该显示"**翻转**时才真正通知读取方；
- *  - 20 秒上限、出流/报错/小窗不显示 —— 全部仍由 [PlayerLoadingHintPolicy.shouldShow]
- *    决定，**语义一个字没改**（判据见 `PlayerLoadingHintPolicyTest`）。
- *
- * ⚠️ 必须是 `BoxScope` 扩展：提示贴在视频区左上角（`Modifier.align(TopStart)`），
- * 而 `align` 只在 BoxScope 里可见。
- */
-@Composable
-private fun BoxScope.PlayerLoadingHint(
-    /** 网页兜底页地址：同时作为 ticker / 计时的重启键（换线路要重新计时） */
-    page: String,
-    hasStream: Boolean,
-    hasErrorMessage: Boolean,
-    inPip: Boolean,
-    clock: PlayerClock,
-) {
-    var sinceLoadMs by remember(page) { mutableLongStateOf(0L) }
-    LaunchedEffect(page) {
-        val startedAt = clock.nowMs()
-        while (sinceLoadMs < PlayerLoadingHintPolicy.MAX_HINT_MS) {
-            sinceLoadMs = clock.nowMs() - startedAt
-            kotlinx.coroutines.delay(250)
-        }
-    }
-    // 判据下沉到 derivedStateOf：250ms 的写入只让**这个布尔**失效，
-    // 而它只在"该显示 / 不该显示"翻转时才真正通知读取方。
-    val show by remember(page, hasStream, hasErrorMessage, inPip) {
-        derivedStateOf {
-            PlayerLoadingHintPolicy.shouldShow(
-                hasWebFallback = true,
-                hasStream = hasStream,
-                sinceLoadMs = sinceLoadMs,
-                hasErrorMessage = hasErrorMessage,
-                inPip = inPip,
-            )
-        }
-    }
-    if (show) {
-        Text(
-            text = "正在连接源站播放页…",
-            style = MaterialTheme.typography.labelMedium,
-            color = Color.White.copy(alpha = 0.8f),
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(Space.sm),
-        )
-    }
-}
-
-/**
- * 死胡同恢复条要显示的内容（P1 真机回归修复，2026-11-01）。
- *
- * ⚠️ 文案的**唯一来源仍是 [WebPageDeadEndPolicy]**，由 `WebSurface`（探测到页面进入
- * 错误态的那一处）产出后上抛给浮层区渲染 —— 两处都不许各自另写一份字面量。
- * 之所以上抛而不是让浮层区自己调 policy：探测与判定都在 `WebSurface` 里，
- * 文案跟着判定走才不会出现"探测改了、文案没跟着改"。
- */
-private data class WebDeadEndBar(
-    val note: String,
-    val reloadLabel: String,
-    val switchLabel: String,
-)
-
-/**
- * 死胡同恢复条（P1 真机回归修复：从 `WebSurface` 内部提到浮层区渲染）。
- *
- * ## 为什么必须挪出来（真机实测，2026-11-01 雷电模拟器 / Android 14）
- *
- * 源站播放器报错后恢复条画得出来，但两个按钮**点不动**：
- * 连点三次（含 uiautomator 精确 bounds）没有任何状态变化、没有一行日志，
- * 而同一时刻 `KEYCODE_BACK` 正常、CDP 里 URL 6 秒没变（导航根本没发生）。
- *
- * 根因是**声明位置**：恢复条原来画在 `WebSurface` 内部的 `Box` 里，
- * 而手势层 `PlayerMediaGestures(modifier = Modifier.fillMaxSize())` 是视频区 `Box` 的
- * **后置兄弟** —— 命中测试先落进手势层那棵 `fillMaxSize()` 的子树，
- * 更早的兄弟子树（`WebSurface`，恢复条在其中）拿不到这次点击。
- *
- * ⚠️ 顺带纠正一条注释误解：手势层并**没有**"消费"点击 ——
- * `PlayerMediaGestures` 不用 `detectTapGestures`，且在未锁定 + 非全屏时
- * `PlayerLock.gestureConfig(...)` 给的是 `tapAction = PASS_THROUGH`（`onTap = null`）、
- * `consumeTap = false`，它一个事件都不消费。**问题出在命中范围，不是消费**。
- *
- * @param bar 文案（来源见 [WebDeadEndBar]）
- * @param onReload 用户点了「重新加载」
- * @param onSwitchLine 用户点了「换线路」
- */
-@Composable
-private fun BoxScope.PlayerDeadEndBar(
-    bar: WebDeadEndBar,
-    onReload: () -> Unit,
-    onSwitchLine: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .align(Alignment.BottomCenter)
-            .fillMaxWidth()
-            .padding(horizontal = Space.md, vertical = Space.sm),
-        contentAlignment = Alignment.Center,
-    ) {
-        Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(Radius.card))
-                .background(Color.Black.copy(alpha = 0.86f))
-                .padding(horizontal = Space.md, vertical = Space.sm),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Space.sm),
-        ) {
-            Text(
-                text = bar.note,
-                style = MaterialTheme.typography.labelMedium,
-                color = Color.White.copy(alpha = 0.9f),
-            )
-            // 两个胶囊的标签本身就是动作词（「重新加载」「换线路」），
-            // 所以 PlayerChip 的 actionLabel 用默认值（= label）即可。
-            PlayerChip(label = bar.reloadLabel, onClick = onReload)
-            PlayerChip(label = bar.switchLabel, onClick = onSwitchLine)
-        }
-    }
 }
 
 /**
@@ -2765,643 +2400,6 @@ private fun VideoSurface(
         },
         modifier = Modifier.fillMaxSize(),
     )
-}
-
-/** WebView 承载源站播放页（用于加密的 JRS 线路） */
-@SuppressLint("SetJavaScriptEnabled")
-@Composable
-private fun WebSurface(
-    url: String,
-    onStreamFound: (String, String?) -> Unit,
-    suppressHint: Boolean = false,
-    /**
-     * 网页线路**确认**播不出来时上报（播放页主框架真实加载失败）。
-     *
-     * ⚠️ P0-1 之后这里只收**事实**，不再收推断：
-     * 只有 [PlaybackHealth.isConfirmedWebFailure] 认可的主框架致命错误码才上报。
-     * 上报后上层允许收掉小窗（处置仍是可逆的 `finish()`）。
-     */
-    onPlaybackDead: () -> Unit = {},
-    /**
-     * 网页线路**疑似**播不出来时上报（时限内没嗅探到任何流）。
-     *
-     * 时限有两条，都在 [WebSniffWatchdog]：页面已 finish 时是 finish 后 15 秒；
-     * 页面**永不** `onPageFinished` 时是从加载起算 30 秒（后者是"永久黑屏"的兜底）。
-     *
-     * 这是**推断**：源站用 MSE/`blob:` 播放、m3u8 地址不带 `.m3u8` 字面量、
-     * 弱网首帧超过时限，都会嗅探不到但画面其实正常。
-     * 所以走独立回调，上层只用于显示提示 + 停自动进小窗，**不**收窗、不关任务。
-     */
-    onPlaybackSuspect: () -> Unit = {},
-    /**
-     * 页面里检测到源站播放器**自己的错误面板**（xgplayer 的 `xgplayer-is-error`）。
-     *
-     * 与 [onPlaybackDead]/[onPlaybackSuspect] 的区别：这条是页面 DOM 里的**事实**
-     * （播放器自己设的状态类），不是我们推断的"嗅探不到"。
-     * 判据见 [com.nbalive.app.ui.WebPageDeadEndPolicy]。
-     */
-    onPageDeadEnd: () -> Unit = {},
-    /**
-     * 恢复条**出现**的那一刻上报一次"疑似"（P18，复核修正版）。
-     *
-     * 为什么需要一条比 [onPageDeadEnd] 更早、又比 [onPlaybackSuspect] 更轻的回调：
-     * 恢复条 1.5 秒就出现，而 [onPageDeadEnd] 要等 9.5 秒；中间这 8 秒里
-     * `playbackSuspect` 仍是 false，用户此刻按 Home 会进一块点不动的坏小窗。
-     *
-     * ⚠️ **绝不能**把它接到 `MainViewModel.onPlaybackSuspect`：
-     * 那个入口在置标记之后紧接着 `advanceAfterNoSignal(...)`（`MainViewModel.kt:1242-1254`），
-     * 1.5 秒就换线会把恢复条与用户的 8 秒选择窗口一起抹掉。
-     * 上层需要的是一个**只置疑似标记、不换线**的入口。
-     */
-    onDeadEndSuspect: () -> Unit = {},
-    /**
-     * 死胡同恢复条的**显示内容**上报（null = 收起）。P1 真机回归修复。
-     *
-     * ⚠️ 为什么恢复条不在这里渲染：本组件是视频区 `Box` 的**早于手势层**的兄弟子树，
-     * 画在这里的按钮拿不到点击（命中测试先落进 `fillMaxSize()` 的手势层）。
-     * 所以这里只负责"该不该显示 + 文案"（文案唯一来源仍是
-     * [com.nbalive.app.ui.WebPageDeadEndPolicy]），渲染交回 `PlayerScreen` 的浮层区。
-     * 判据：`PlayerFixTest.恢复条必须在手势层之后渲染`。
-     */
-    onDeadEndBarChanged: (WebDeadEndBar?) -> Unit = {},
-    /**
-     * 「重新加载」请求（**计数**，不是布尔事件）。
-     *
-     * 浮层区的按钮只能表达"用户点了"，真正的导航逻辑（`targetUrl` / `reloadSeq` /
-     * `pageErrorAt`）只有本组件知道，所以用计数把请求传进来：
-     * 计数只增不减，重组合并时不会像布尔事件那样被吞掉
-     * （同一取舍见 `PipState.expandRequests`）。
-     */
-    reloadRequest: Int = 0,
-    /**
-     * 「用户要求重连」的意图序号（根因见 [com.nbalive.app.ui.PlayerUiState.reconnectNonce]）。
-     *
-     * ⚠️ 网页线路的重连**只能**靠它：`play()` 会把同一个播放页地址原地写回，
-     * `navigationTag` 不变 → `update` 块不调 `loadUrl`，WebView 原样停在死页上。
-     * 用户点刷新"没反应"，指的就是这一支。
-     */
-    reconnectNonce: Long = 0L,
-) {
-    val onStreamFoundState = rememberUpdatedState(onStreamFound)
-    val onPlaybackDeadState = rememberUpdatedState(onPlaybackDead)
-    val onPlaybackSuspectState = rememberUpdatedState(onPlaybackSuspect)
-    val onPageDeadEndState = rememberUpdatedState(onPageDeadEnd)
-    val onDeadEndSuspectState = rememberUpdatedState(onDeadEndSuspect)
-    val onDeadEndBarChangedState = rememberUpdatedState(onDeadEndBarChanged)
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var webView by remember { mutableStateOf<WebView?>(null) }
-
-    // ---------- 嗅探状态（P4 / P5 / P10） ----------
-    // ⚠️ 计时一律用**单调时钟** `SystemClock.elapsedRealtime()`，用墙钟会被用户改系统时间/
-    // 跨时区搞坏（计时永远不到点或立刻到点）。这里展开写默认实现（等价于 `PlayerClock.System`），
-    // 让这条口径在**本组件体内**直接可读 —— WebSniffWatchdogTest 的
-    // "loadStartedAt 必须来自单调时钟" 锚的正是这里。
-    val clock = remember { PlayerClock { android.os.SystemClock.elapsedRealtime() } }
-    // 媒体请求记账（见过吗 / 最近一次什么时候）+ 加载起点 + 导航代次，全部收进 WebSniffState。
-    // 原来：`sawMediaRequest` 是只 set(true) 的 AtomicBoolean（P4）、
-    // `loadStartedAt` 只按 url remember（P5）—— 两者都不随导航复位，于是
-    // 「重新加载 / 退回原页」之后看门狗要么永久沉默、要么按旧基准提前判疑似。
-    // 线程约定与判据见 WebSniffState（它有 JVM 单测）。
-    val sniff = remember(url) { WebSniffState(clock) }
-    // 页面是否已完成首次加载：嗅探计时必须在它**之后**才开始。
-    // 否则计时从 loadUrl 那一刻起跑，源站播放页常有 2~3 跳重定向，
-    // 光导航就吃掉十几秒，留给播放器的时间根本不够 —— 正常线路也会被判疑似。
-    //
-    // ⚠️ 它必须留在这里做 **Compose 快照状态**：`LaunchedEffect(url, pageFinishedAt, …)`
-    // 靠它变化立刻重跑那一轮采样（WebSniffState 里是普通字段，不会触发 effect 重启）。
-    var pageFinishedAt by remember(url) { mutableLongStateOf(0L) }
-    // 被守卫拦下的跳转说明（04-P1-3/4）。源站广告把播放页导航走时，
-    // 这条路径不报 ExoPlayer 错误、也不报 onReceivedError，界面必须自己说话，
-    // 否则用户只看到一个动不了的广告页，以为 App 卡死。
-    var blockedNavigation by remember(url) { mutableStateOf("") }
-
-    /**
-     * 每次"重新导航"（首次加载 / 回到原始壳页 / 退回原播放页）都必须先走这里：
-     * **P4 + P5 的唯一复位入口**（导航代次 +1、媒体请求记账清零、加载基准重置）。
-     */
-    fun beginNavigation() {
-        sniff.onNavigationStarted()
-        pageFinishedAt = 0L
-    }
-
-    // ---------- 任务 D：跳过播放页壳，直接加载玩家页（2026-10-30「解析播放太慢」） ----------
-    // 播放页壳（约 2KB）会先拉跨站 jquery 与 parser-blocking 的 t.js，实测 0.1~27 秒；
-    // 真正的玩家页地址可以从壳页 HTML 里算出来（见 PlayerPageResolver）。
-    // 用 OkHttp 拉壳页（**不执行脚本**，通常几百毫秒内返回），算出 paps 地址后让 WebView 直接加载它。
-    //
-    // ⚠️ 任何失败都必须静默回退到原播放页：
-    //  - 拉不到 / 解析不出 → targetUrl 保持 url；
-    //  - 直接加载 paps 后 6 秒内一个媒体请求都没有 → 再退回原播放页（源站改版时的兜底）。
-    var targetUrl by remember(url) { mutableStateOf(url) }
-    // 导航代次（H6）：原来用 `directPlayerTried` 把这条捷径钉在"每个 url 只跑一次"上，
-    // 于是「重新加载」只能 `reload()` 当前地址 —— 捷径路径下那正是**同一个旧签名**。
-    // 现在"重新跑一次捷径"变成显式代次（进 effect 的 key）：点重新加载 → 代次 +1。
-    var reloadSeq by remember(url) { mutableIntStateOf(0) }
-    // 导航标识 = 代次 + 重连意图 + 目标地址。
-    // ⚠️ 只比较地址会让"地址没变但要求重新加载"落空（旧实现在捷径路径下就是这样），
-    // 带上代次之后，即使 targetUrl 与当前 tag 相同也会真的 `loadUrl` 一次。
-    // ⚠️ reconnectNonce 也必须进来（2026-11-17「刷新没反应」）：底栏那个刷新图标
-    // 走的是 VM 的 reconnect，它把**同一个播放页地址**原地写回，
-    // 只有意图序号能让这里观察到"用户要求重来一次"。
-    val navigationTag = "$reloadSeq|$reconnectNonce|$targetUrl"
-    LaunchedEffect(url, reloadSeq, reconnectNonce) {
-        // ⚠️ 首轮、「重新加载」与「重连」走**同一条路**：拉壳页 → 算新的 paps → 让 WebView 直接加载它。
-        // 解析失败时 targetUrl 保持 url（回退语义与改动前一致，只是现在每次都显式写一遍）。
-        val html = kotlinx.coroutines.withTimeoutOrNull(PlayerPageResolver.SHELL_FETCH_TIMEOUT_MS) {
-            runCatching {
-                HttpClient.shared.get(url, HttpClient.shared.refererOf(url), fastFail = true)
-            }.getOrNull()
-        }
-        val direct = html?.let { PlayerPageResolver.resolvePlayerUrl(it, url) }
-        // 壳页 → paps 也是一次新导航：嗅探状态与计时基准都要复位，
-        // 否则壳页那一小段里观察到的媒体请求会被算到新页面上。
-        beginNavigation()
-        targetUrl = direct ?: url
-    }
-    // 兜底：直接加载玩家页后迟迟没有任何媒体请求 → 可能源站改版/需要壳页里的额外脚本，
-    // 退回原播放页重来一次（只退一次，避免来回跳）。
-    LaunchedEffect(targetUrl) {
-        if (targetUrl == url) return@LaunchedEffect
-        delay(6_000)
-        if (!sniff.sawMediaRequest() && pageFinishedAt > 0L) {
-            // 退回原播放页同样是一次导航：不复位的话，刚加载的原页会按 paps 页的
-            // finish 时刻计时（P5 —— 只等几秒就被判疑似）。
-            beginNavigation()
-            targetUrl = url
-        }
-    }
-
-    // 源站页面可能一片黑且永远不出流（比赛已结束、播放器 JS 没跑起来）：
-// 两条时限内没看到任何媒体请求，就给用户明确提示、并让上层自动换线，
-// 而不是干等黑屏。嗅探成功后本组件会被 VideoSurface 替换、协程自动取消，无需手动复位。
-//
-// ⚠️ 两条时限都定义在 [WebSniffWatchdog]（判据唯一来源）：
-//  - 页面已 finish：finish 之后 15 秒；
-//  - 页面**永不** finish：从 loadUrl 起算 30 秒（没有这条兜底时限时，
-//    这类页面会让看门狗彻底失效 —— 见下面的说明）。
-    //
-    // ⚠️ suppressHint 只抑制**用户可见的提示**，不能连判定一起跳过：
-    // 嗅探过但直连失败、退回网页播放时 suppressHint=true，
-    // 而那恰恰是最需要留痕的情况 —— 网页里的源站播放器会自己画一句
-    // 「网络错误 / 请试试 刷新」（这句不在 App 代码里，读不到）。
-    //
-    // ⚠️ 判死分级（P0-1）：这一条只报**疑似**（onPlaybackSuspect），不再报死亡。
-    // 它本质是推断，误判代价原本却是"移除整个任务"，两者不成比例。
-    var noSignal by remember(url) { mutableStateOf(false) }
-    // ⚠️ 判据**唯一来源**是 [WebSniffWatchdog]（有单测）；这里只负责轮询采样与执行。
-    //
-    // 早先这里的第一句是 `if (pageFinishedAt == 0L) return@LaunchedEffect`：
-    // 判据被 onPageFinished 门控 —— 源站播放页被广告/坏 iframe 卡住永不 finish 时，
-    // 看门狗永远不触发，既不提示也不自动换线，就是**永久黑屏**（实测纯黑 95 秒、
-    // logcat 一条相关输出都没有）。现在两条时限并列：永不 finish 走"从加载起算的硬上限"，
-    // 已 finish 走"finish 后 15 秒"。
-    LaunchedEffect(url, pageFinishedAt, suppressHint) {
-        while (true) {
-            val reported = WebSniffWatchdog.shouldReport(
-                loadStartedAt = sniff.loadStartedAtMs(),
-                pageFinishedAt = pageFinishedAt,
-                nowMs = clock.nowMs(),
-                sawMediaRequest = sniff.sawMediaRequest(),
-            )
-            if (reported) {
-                // ⚠️ suppressHint 只抑制**用户可见的提示**，不抑制判定与上报：
-                // 嗅探过但直连失败、退回网页播放时 suppressHint=true，
-                // 而那恰恰是最需要留痕的情况（见上面那段说明）。
-                if (!suppressHint) noSignal = true
-                onPlaybackSuspectState.value()
-                return@LaunchedEffect
-            }
-            delay(WebSniffWatchdog.POLL_MS)
-        }
-    }
-
-    // ---------- 源站播放器自己报错（2026-10-31「点刷新没有反应」） ----------
-    // 页面里画了「网络错误 / 请试试 刷新」时，点那个「刷新」是**点不动**的：
-    // xgplayer 的 retry() 只是把同一个 config.url 重新赋给 <video>，
-    // 而那个地址已经失效（详见 WebPageDeadEndPolicy 的注释）。
-    // 这条路径既没有 onPlayerError、也没有 onReceivedError（页面加载是成功的），
-    // 只能由我们主动探测页面 DOM，并给出自己的出口。
-    //
-    // ⚠️ 探测用轮询 + evaluateJavascript：WebView 没有"页面 JS 报错"的宿主回调，
-    // 这是唯一能知道页面进入错误态的办法。
-    var pageDeadEnd by remember(url) { mutableStateOf(false) }
-    // 首次探测到错误的时刻（单调时钟）；0 = 还没探测到
-    var pageErrorAt by remember(url) { mutableLongStateOf(0L) }
-    // 连续「干净」的探测轮数：P12 的退避输入（探到错误立刻归零）
-    var cleanProbes by remember(url) { mutableIntStateOf(0) }
-    LaunchedEffect(url, targetUrl, reconnectNonce) {
-        // 导航变化 → 这条循环重启：与**上一个**页面绑定的出口状态先清零（P4/P5 的同一入口）。
-        // 不清的话，上一个页面留下的错误时刻会让新页面刚打开就顶着恢复条。
-        // ⚠️ reconnectNonce 也进 key：重连就是一次新的 loadUrl，
-        // 地址没变时只有它能让这条探测循环回到"重新开始"的基准。
-        pageErrorAt = 0L
-        pageDeadEnd = false
-        cleanProbes = 0
-        while (true) {
-            val view = webView
-            if (view != null) {
-                view.evaluateJavascript(WebErrorProbeScript.HAS_ERROR) { raw ->
-                    if (WebErrorProbeScript.detectsError(raw)) {
-                        cleanProbes = 0
-                        if (pageErrorAt == 0L) pageErrorAt = clock.nowMs()
-                    } else if (pageErrorAt != 0L) {
-                        // 页面自己恢复了（源站偶尔会重连成功）：把出口收掉，
-                        // 别让用户对着一条"其实已经好了"的提示。
-                        pageErrorAt = 0L
-                        pageDeadEnd = false
-                    } else {
-                        cleanProbes++
-                    }
-                }
-            }
-            // P12（player.md 第 12 条）：原来是无条件 1Hz —— 整个网页播放期间每秒一次
-            // JSBridge 往返（页面内还要遍历同源 iframe 并取 getComputedStyle），
-            // 与同样 1Hz 的嗅探看门狗叠加成 2Hz。现在首轮密集、页面稳定后 / 已出流后退避。
-            delay(
-                WebPageDeadEndPolicy.probeIntervalMs(
-                    consecutiveClean = cleanProbes,
-                    hasStream = PlaybackHealth.hasStreamNow(
-                        recentMediaRequestAtMs = sniff.lastMediaRequestAtMs(),
-                        nowMs = clock.nowMs(),
-                    ),
-                ),
-            )
-        }
-    }
-    // 判据唯一来源是 WebPageDeadEndPolicy（有单测）；这里只采样 + 执行。
-    // 计时起点是"第一次探测到错误"，所以确认期与自动兜底都从那一刻算。
-    LaunchedEffect(url, pageErrorAt) {
-        if (pageErrorAt == 0L) return@LaunchedEffect
-        while (true) {
-            val elapsed = clock.nowMs() - pageErrorAt
-            // P2（复核修正版）：`hasStream` 不再是写死的常量，而是"**现在**是否真的在出流"——
-            // 最近 2 秒内还有新的媒体请求才算（判据 PlaybackHealth.hasStreamNow）。
-            // ⚠️ 不能传 `sniff.sawMediaRequest()`：那个标志一旦为 true 就永不回 false，
-            // 而本功能唯一的目标场景恰恰是"页面发过媒体请求、只是那条 404"——
-            // 接上它会把这道出口永久关掉（review/opt/verification.md 第 2 节）。
-            val hasStream = PlaybackHealth.hasStreamNow(
-                recentMediaRequestAtMs = sniff.lastMediaRequestAtMs(),
-                nowMs = clock.nowMs(),
-            )
-            val detected = pageErrorAt > 0L
-            if (WebPageDeadEndPolicy.shouldOffer(
-                    hasStream = hasStream,
-                    pageErrorDetected = detected,
-                    sinceDetectedMs = elapsed,
-                )
-            ) {
-                // P18（复核修正版）：恢复条一出现就**同步**上报"疑似"，上层据此停掉
-                // 「按 Home 自动进小窗」。onPageDeadEnd 要等到 9.5 秒，中间这 8 秒里
-                // playbackSuspect 仍是 false —— 用户此刻按 Home 会进一块点不动的坏小窗。
-                // ⚠️ 必须走 onDeadEndSuspect（只置标记、不换线）：onPlaybackSuspect 在
-                // MainViewModel 里紧跟着 advanceAfterNoSignal，1.5 秒就换线会把恢复条
-                // 与用户的 8 秒选择窗口一起抹掉。
-                if (WebPageDeadEndPolicy.shouldEscalateSuspectOnOffer(pageDeadEnd)) {
-                    pageDeadEnd = true
-                    onDeadEndSuspectState.value()
-                }
-            }
-            if (WebPageDeadEndPolicy.shouldAutoAdvance(
-                    hasStream = hasStream,
-                    pageErrorDetected = detected,
-                    sinceDetectedMs = elapsed,
-                )
-            ) {
-                // 出口摆了一会儿没人点：替用户换下一条线，别让他干等一块死面板
-                onPageDeadEndState.value()
-                return@LaunchedEffect
-            }
-            delay(WebPageDeadEndPolicy.PROBE_INTERVAL_MS)
-        }
-    }
-
-    // 与 ExoPlayer 同理：退到后台（非小窗）时暂停页面定时器，省电并防止声音后台外放。
-    //
-    // ⚠️ `onPause()` + `pauseTimers()` **停不掉 HTML5 媒体**（review/01-player.md P2-3）：
-    // 它们只暂停页面渲染与 JS 定时器，`<video>`/`<audio>` 照样出声 ——
-    // 用户锁屏后声音还在外放。WebView 没有公开 API 能停媒体，
-    // 只能注入脚本调 pause()（脚本见 WebMediaPauseScript，有单测）。
-    // 直连路径没这个问题：ExoPlayer 由 ON_STOP 显式 pause()。
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_STOP -> {
-                    webView?.evaluateJavascript(WebMediaPauseScript.PAUSE_ALL, null)
-                    webView?.pauseTimers()
-                    webView?.onPause()
-                }
-                Lifecycle.Event.ON_START -> {
-                    webView?.resumeTimers()
-                    webView?.onResume()
-                    // 只恢复**被我们暂停过**的媒体，不碰用户自己暂停的
-                    webView?.evaluateJavascript(WebMediaPauseScript.RESUME_PAUSED, null)
-                }
-                else -> Unit
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    Box(Modifier.fillMaxSize()) {
-        AndroidView(
-            factory = { ctx ->
-                WebView(ctx).apply {
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    )
-                    setBackgroundColor(AndroidColor.BLACK)
-                    // 网页线路没有 PlayerView，常亮标志加在 WebView 上。
-                    // 与直连路径同理：绑在 View 上，随可见性自动生效/失效。
-                    keepScreenOn = true
-                    settings.apply {
-                        javaScriptEnabled = true
-                        domStorageEnabled = true
-                        mediaPlaybackRequiresUserGesture = false
-                        // 播放页是 http，其视频切片常是 https 反向代理后的 http；
-                        // 收紧成 COMPATIBILITY 会黑屏，这是实测后的有意取舍
-                        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                        userAgentString = HttpClient.USER_AGENT
-                        // ⚠️ 显式关掉本地文件访问（review/04-security.md P2-3）：
-                        // API 24~29 上这两个开关**默认是 true**，源站页面里的 JS
-                        // 可以借此探测 `file://` 路径下的文件是否存在
-                        // （存在性探测 → 指纹/本地文件枚举）。
-                        // 播放页完全不需要读本地文件，关掉零成本。
-                        allowFileAccess = false
-                        allowContentAccess = false
-                    }
-                    // ⚠️ 主框架导航必须过白名单（review/01「广告把播放页导航走」+ 04-P1-3/4）。
-                    // 旧实现只挡非 http(s)：源站广告脚本一句 location.href = "https://广告页"
-                    // 就能把播放页整个换掉，而那条路径既不报 ExoPlayer 错误、
-                    // 也不报 onReceivedError（导航本身成功），App 会一直以为"还在播"。
-                    // 判据集中在 WebNavigationPolicy（可单测），这里只负责执行与留痕。
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldOverrideUrlLoading(
-                            view: WebView?,
-                            request: WebResourceRequest?,
-                        ): Boolean {
-                            val blocked = WebNavigationPolicy.blockReason(
-                                url = request?.url?.toString(),
-                                currentUrl = view?.url,
-                                isMainFrame = request?.isForMainFrame != false,
-                            )
-                            if (blocked.isEmpty()) return false
-                            blockedNavigation = blocked
-                            debugLog("WebSurface", blocked)
-                            return true
-                        }
-
-                        // 嗅探源站 JS 解密后真正请求的 m3u8：拿到就上报，交给 ExoPlayer 直连
-                        override fun shouldInterceptRequest(
-                            view: WebView?,
-                            request: WebResourceRequest?,
-                        ): android.webkit.WebResourceResponse? {
-                            val u = request?.url?.toString().orEmpty()
-                            // ⚠️ 本回调在**后台线程**执行，写 Compose 状态会踩线程，
-                            // 所以媒体请求的记账放在 WebSniffState 里（原子类型，方法自己取时钟），
-                            // 判定处再读 —— 见 WebSniffState 的线程约定。
-                            if (PlaybackHealth.isMediaRequest(u)) sniff.markMediaRequest()
-                            if (PlaybackHealth.isPlaylistRequest(u)) {
-                                val ref = request?.requestHeaders?.entries
-                                    ?.firstOrNull { it.key.equals("Referer", true) }?.value
-                                onStreamFoundState.value(u, ref)
-                            }
-                            return super.shouldInterceptRequest(view, request)
-                        }
-
-                        /**
-                         * 播放页主框架报错。
-                         *
-                         * ⚠️ P1-1：**不是所有 errorCode 都算播不出来**。
-                         * 旧代码只判 `isForMainFrame` 就上报死亡，于是
-                         * 源站页面里一句 `location.href = ...` 跳转、
-                         * 或用户连点两次「重连」（update 里的 loadUrl 打断上一次导航），
-                         * 主框架会收到 `ERR_ABORTED` —— 那是"导航被取代"，不是失败，
-                         * 却被判成了彻底死了。
-                         * 判据筛选集中在 [PlaybackHealth.isConfirmedWebFailure]（可单测）。
-                         */
-                        override fun onReceivedError(
-                            view: WebView?,
-                            request: WebResourceRequest?,
-                            error: android.webkit.WebResourceError?,
-                        ) {
-                            if (!PlaybackHealth.isConfirmedWebFailure(
-                                    errorCode = error?.errorCode,
-                                    isForMainFrame = request?.isForMainFrame == true,
-                                    isRedirect = request?.isRedirect == true,
-                                    pageFinished = pageFinishedAt > 0L,
-                                )
-                            ) {
-                                // 子资源失败 / 重定向 / 加载中：都可能自愈。
-                                // 真出问题由 15 秒的「疑似」计时器兜住，不在这里抢判死亡。
-                                return
-                            }
-                            onPlaybackDeadState.value()
-                        }
-
-                        /**
-                         * 主页面加载完成 —— 「疑似」计时从这里才开始跑（P0-1 建议的第三条修法）。
-                         *
-                         * ⚠️ 这个回调在 `WebViewClient` 上，不在 `WebChromeClient` 上。
-                         *
-                         * 用单调时钟（`SystemClock.elapsedRealtime`）而不是墙钟：
-                         * 用户改系统时间/时区、或跨时区旅行时墙钟会跳变，
-                         * 那会让计时永远不到点或立刻到点。
-                         */
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            super.onPageFinished(view, url)
-                            pageFinishedAt = clock.nowMs()
-                        }
-                    }
-                    webChromeClient = object : WebChromeClient() {
-                        // 源站常弹“备用网址”alert，直接吞掉，避免挡住播放器
-                        override fun onJsAlert(
-                            view: WebView?,
-                            url: String?,
-                            message: String?,
-                            result: android.webkit.JsResult?,
-                        ): Boolean {
-                            result?.confirm()
-                            return true
-                        }
-
-                        // confirm 多为广告/引流弹窗，替用户点"取消"而不是默认同意
-                        override fun onJsConfirm(
-                            view: WebView?,
-                            url: String?,
-                            message: String?,
-                            result: android.webkit.JsResult?,
-                        ): Boolean {
-                            result?.cancel()
-                            return true
-                        }
-                    }
-                    loadUrl(targetUrl)
-                    // ⚠️ tag 用 navigationTag（代次 + 地址）而不是裸地址：见它的 KDoc ——
-                    // 地址没变但要求"重新加载"时（H6），裸地址比较会让 loadUrl 落空。
-                    tag = navigationTag
-                    webView = this
-                }
-            },
-            update = { view ->
-                // 注意不能比较 view.url：页面会自行跳转（sm.html -> 内层播放页），
-                // 那样每次重组都会重新 loadUrl，把正在播的流打断。用 tag 记住"我们请求的导航"。
-                if (view.tag != navigationTag) {
-                    view.tag = navigationTag
-                    // ⚠️ 真机取证锚点（与 H6 那条同一条纪律）：用户报"点了刷新没反应"时，
-                    // 这一行是"重连意图确实变成了一次真实导航"的唯一客观证据 ——
-                    // 没有它，"界面没收到意图"与"收到了但导航没发生"分不开。
-                    // ⚠️ 绝不能整串打 navigationTag：它拼了 targetUrl，
-                    // 而捷径路径下那是带 encodedStr 签名的 paps 地址 —— 签名会直接进 logcat。
-                    // 只打代次/意图这两个数 + 脱敏后的地址。
-                    debugLog("WebSurface", "navigate seq=$reloadSeq nonce=$reconnectNonce → ${redactUrl(targetUrl)}")
-                    view.loadUrl(targetUrl)
-                }
-            },
-            onRelease = { view ->
-                // WebView 不 destroy 会一直持有 Activity 上下文和渲染进程内存；
-                // 反复进出网页线路会累积到 OOM
-                (view.parent as? ViewGroup)?.removeView(view)
-                view.stopLoading()
-                view.loadUrl("about:blank")
-                view.webChromeClient = null
-                view.webViewClient = WebViewClient()
-                view.clearHistory()
-                view.destroy()
-                // 必须置空：生命周期观察者还持有这个引用，
-                // 对已 destroy 的 WebView 调 pauseTimers() 会崩
-                webView = null
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
-
-        if (noSignal) {
-            // 半透明提示压在黑屏上：告诉用户大概率是比赛已结束，可换线路；点击可关闭
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.55f))
-                    .clickable(
-                        onClickLabel = "关闭提示",
-                        role = Role.Button,
-                    ) { noSignal = false },
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(
-                        Icons.Filled.Warning,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.tertiary,
-                        modifier = Modifier.size(28.dp),
-                    )
-                    Spacer(Modifier.height(Space.sm))
-                    Text(
-                        text = "该线路暂无信号",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = Color.White,
-                    )
-                    Spacer(Modifier.height(Space.xs))
-                    Text(
-                        text = "比赛可能已结束，可切换其他线路",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.75f),
-                    )
-                }
-            }
-        }
-        if (blockedNavigation.isNotEmpty()) {
-            // 广告跳转已被拦下：页面仍在原处，但必须告诉用户刚刚发生了什么，
-            // 否则他只看到一个动不了的广告页，以为 App 卡死。点击即关闭。
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.55f))
-                    .clickable(
-                        onClickLabel = "关闭提示",
-                        role = Role.Button,
-                    ) { blockedNavigation = "" },
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(horizontal = 24.dp),
-                ) {
-                    Icon(
-                        Icons.Filled.Warning,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.tertiary,
-                        modifier = Modifier.size(28.dp),
-                    )
-                    Spacer(Modifier.height(Space.sm))
-                    Text(
-                        text = "已拦下一个可疑跳转",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = Color.White,
-                    )
-                    Spacer(Modifier.height(Space.xs))
-                    Text(
-                        // blockReason 只含域名，不带 query —— 签名凭证不能上屏。
-                        text = blockedNavigation,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.75f),
-                        textAlign = TextAlign.Center,
-                    )
-                }
-            }
-        }
-
-        // ---------- 死胡同恢复条：只上报"该不该显示 + 文案"，渲染交给浮层区 ----------
-        // ⚠️ P1 真机回归修复（2026-11-01 雷电模拟器实测）：
-        // 恢复条原来就画在这个位置，而本组件是视频区 `Box` 中**早于手势层**的兄弟子树 ——
-        // 命中测试先落进 `fillMaxSize()` 的手势层那棵子树，于是
-        // 「重新加载 / 换线路」两个按钮**点不动**：连点三次没有任何状态变化、
-        // 没有一行日志，而同一时刻 `KEYCODE_BACK` 正常、CDP 里 URL 6 秒都没变。
-        // 现在渲染挪到 `PlayerScreen` 的浮层区（`PlayerDeadEndBar`，声明在手势层之后），
-        // 与顶栏/底栏同级 —— 那才是"点得动"的那一层。
-        //
-        // ⚠️ 文案的唯一来源仍是 [com.nbalive.app.ui.WebPageDeadEndPolicy]：
-        // 探测与判定都在本组件里，文案跟着判定走，浮层区只渲染、不另写字面量
-        //（既有 `WebPageDeadEndWiringTest` 的锚点就在 `fun WebSurface(` 体内）。
-        LaunchedEffect(pageDeadEnd) {
-            // 真机回归的可观测性（2026-11-01）：这条路径原来一行日志都没有，
-            // 按钮点不动时无法区分"没点到"与"点了没生效"（两者的排查方向完全相反）。
-            debugLog("WebSurface", "dead-end bar -> ${if (pageDeadEnd) "show" else "hide"}")
-            onDeadEndBarChangedState.value(
-                if (pageDeadEnd) {
-                    WebDeadEndBar(
-                        note = WebPageDeadEndPolicy.note(),
-                        reloadLabel = WebPageDeadEndPolicy.reloadLabel(),
-                        switchLabel = WebPageDeadEndPolicy.switchLabel(),
-                    )
-                } else {
-                    // 页面自己恢复了 / 用户已经处理过 / 换线路了：把恢复条收掉
-                    null
-                },
-            )
-        }
-
-        // 「重新加载」的**计数式请求**：按钮现在住在浮层区，而真正的导航逻辑
-        // （targetUrl / reloadSeq / pageErrorAt）只有本组件知道，所以用计数把请求传进来
-        //（布尔事件会在重组合并时被吞掉；同一取舍见 `PipState.expandRequests`）。
-        //
-        // ⚠️ H6（player.md 第 1 条）：**不能** `webView.reload()` ——
-        // 走 PlayerPageResolver 捷径时当前页就是 `paps.html?id=<旧 encodedStr>`，
-        // reload 只会用同一个 encodedStr 重发一次请求，解出来还是那条死地址。
-        // 回到**原始壳页**重新解析（并让捷径重跑一次）才拿得到新的 encodedStr。
-        // 判据抽在 WebPageDeadEndPolicy.targetOnReload（有单测）。
-        LaunchedEffect(reloadRequest) {
-            if (reloadRequest <= 0) return@LaunchedEffect
-            // 同上：这条路径原来没有任何日志，真机上"点了没反应"时无法定位。
-            // URL 走 redactUrl：签名（encodedStr / auth_key）不进 logcat，只留 host+path 便于定位。
-            debugLog("WebSurface", "reload requested #$reloadRequest from ${redactUrl(targetUrl)}")
-            pageDeadEnd = false
-            pageErrorAt = 0L
-            targetUrl = WebPageDeadEndPolicy.targetOnReload(url, targetUrl)
-            reloadSeq++
-            beginNavigation()
-        }
-    }
 }
 
 

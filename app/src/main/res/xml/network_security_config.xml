@@ -36,19 +36,13 @@
   ⚠️ 绝不要把 play.sportsteam*.com 或 *.jrszb444.com 收进"禁明文"清单：
   它们**就是**明文提供服务的，收了等于播放全挂。
 
-  ## ⚠️ 曾经收错过一次：im-imgs-bucket.oss-accelerate.aliyuncs.com（线上黑屏事故）
+  ## 2026-12-03 清理
 
-  该主机早先被收进"禁明文"清单，理由是"App 自己的 JRKAN 列表 js 走 https"——
-  但**源站播放器自己的脚本 `pjs.js` / `8.js` 正是从这台主机以 http 加载的**，
-  而且发起者是我们 WebView 里的源站页面，不是 App 自己：
-    - v1.2.12：全局放行明文 → 脚本加载成功 → 网页播放链路正常，非主播线路能看；
-    - v1.2.13 起收紧了这台主机 → WebView 收到
-      `net::ERR_CLEARTEXT_NOT_PERMITTED`（实测探针日志）→ 播放器 iframe 永不创建
-      → 一直没有任何媒体请求 → **只有主播线路（走 ExoPlayer 直连）能看，其他线路全黑**。
-  所以它必须**显式允许明文**（下面那条 domain-config）：这不是放松纪律，
-  而是把"由 WebView 承载的源站资源"和"App 自己发起的 https-only 请求"分开对待。
-  这条边界由 CleartextPolicyTest 双向钉住（该禁的禁、该放的放，含上面这段事故证据）。
+  移除 WebView 播放后，原本为"WebView 承载的源站脚本"显式放行明文的
+  im-imgs-bucket.oss-accelerate.aliyuncs.com domain-config 已删除。
+  base-config 的全局明文许可保留（m3u8 CDN 主机名运行时生成，无法写死白名单）。
 -->
+
 <network-security-config xmlns:tools="http://schemas.android.com/tools">
     <!--
       InsecureBaseConfiguration：明文许可是产品硬需求（见文件头说明），
@@ -72,9 +66,8 @@
     </domain-config>
 
     <!--
-      App 自己发起、只以 https 访问、WebView 从不加载的其余主机（同上纪律）。
-      ⚠️ 这里绝不包含 play.sportsteam*.com / *.jrszb444.com（明文播放硬需求），
-      也不包含 im-imgs-bucket.oss-accelerate.aliyuncs.com（WebView 源站脚本，见事故记录）。
+      App 自己发起、只以 https 访问的其余主机（同上纪律）。
+      ⚠️ 这里绝不包含 play.sportsteam*.com / *.jrszb444.com（明文播放硬需求）。
     -->
     <domain-config cleartextTrafficPermitted="false">
         <domain includeSubdomains="true">site.api.espn.com</domain>
@@ -87,14 +80,5 @@
     </domain-config>
     <domain-config cleartextTrafficPermitted="false">
         <domain includeSubdomains="true">www.xixizb.com</domain>
-    </domain-config>
-
-    <!--
-      ⚠️ 必须**允许明文**：源站播放器脚本（pjs.js / 8.js）由 WebView 里的源站页面
-      以 http 加载。禁止它 = 网页播放链路第一步就断（线上黑屏事故的根因，见文件头）。
-      显式写成 true 而不是删掉这条，是为了留下"这是**有意**放行"的痕迹。
-    -->
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="true">im-imgs-bucket.oss-accelerate.aliyuncs.com</domain>
     </domain-config>
 </network-security-config>

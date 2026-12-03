@@ -84,13 +84,6 @@ class ZeroConsumerGuardTest {
                 "直接交给播放页 -> 一块空播放器而不是占位（与详情页不对称）",
         ),
         Wiring(
-            symbol = "PlaybackHealth.showsSuspectHint(",
-            file = "NbaLiveApp.kt",
-            minCalls = 1,
-            why = "B2【高】：KDoc 与 review/01-player.md:41 都要求 SUSPECT「用于显示提示」，" +
-                "生产零调用 = 嗅探超时后界面毫无提示（`partialError` 同款形态）",
-        ),
-        Wiring(
             symbol = "CardSemantics.ACTION_LABEL",
             file = "LiveNowScreen.kt",
             minCalls = 1,

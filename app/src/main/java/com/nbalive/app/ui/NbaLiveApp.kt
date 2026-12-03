@@ -225,15 +225,12 @@ private fun RouteHost(
     // **不是** errorMessage：错误文案还承担"已自动切换线路"这类过渡提示，
     // 那种情况切换完照样能播，不能把小窗收掉。
     //
-    // ⚠️ P0-1：疑似异常（playbackSuspect，来自嗅探超时这类**推断**）
-    // 也要挡住自动进小窗 —— 但只挡"新按 Home 时自动弹窗"，
-    // **不**收掉已经在播的小窗。分级与处置权限集中在 [PlaybackHealth]。
-    // 当前健康等级：事实优先于推断
+    // 当前健康等级：2026-12-03 移除 WebView 后只剩"确认失败"一种判据
+    // （嗅探超时的"疑似"随 WebView 一起移除）。分级与处置集中在 [PlaybackHealth]。
     val playbackLevel = PlaybackHealth.levelOf(
-        sniffTimedOut = playerState.playbackSuspect,
         confirmedFailure = playerState.playbackDead,
     )
-    val playingNow = (playerState.streamUrl != null || playerState.webFallbackUrl != null) &&
+    val playingNow = playerState.streamUrl != null &&
         !PlaybackHealth.blocksAutoEnterPip(playbackLevel)
 
     // 画中画接线（P2-6）：状态与粘性开关的**顺序**写在 AppPipEffects 里，
@@ -326,7 +323,6 @@ private fun RouteHost(
 
             MissingMatchState.Render -> PlayerBranch(
                 playerState = playerState,
-                playbackLevel = playbackLevel,
                 liveMatches = liveMatches,
                 otherMatches = listState.matches,
                 refreshing = listState.busy,
@@ -354,7 +350,6 @@ private fun RouteHost(
 @Composable
 private fun PlayerBranch(
     playerState: PlayerUiState,
-    playbackLevel: PlaybackHealth.Level,
     liveMatches: List<Match>,
     otherMatches: List<Match>,
     refreshing: Boolean,
@@ -374,7 +369,6 @@ private fun PlayerBranch(
         resolving = playerState.resolving,
         streamUrl = playerState.streamUrl,
         streamReferer = playerState.streamReferer,
-        webFallbackUrl = playerState.webFallbackUrl,
         // 重连意图序号：地址不变时它是"用户要求重来"唯一的可观察信号（见 reconnectNonce 的 KDoc）
         reconnectNonce = playerState.reconnectNonce,
         // 非全屏时常驻提示卡（全屏下卡片不渲染，由 Snackbar 负责）
@@ -385,19 +379,6 @@ private fun PlayerBranch(
             viewModel.playMatch(m)
         },
         onPlaybackError = viewModel::onPlaybackFailed,
-        onPlaybackDead = viewModel::onPlaybackDead,
-        onPlaybackSuspect = viewModel::onPlaybackSuspect,
-        onPageDeadEnd = viewModel::onPageDeadEnd,
-        // P18：恢复条出现（约 1.5s）那一刻就置"疑似" ——
-        // 到自动换线（9.5s）之间的 8 秒里 `blocksAutoEnterPip` 生效，
-        // 用户按 Home 不会进一块坏小窗。⚠️ 走的是**只置标记、不换线**的入口
-        //（复用 onPlaybackSuspect 会把恢复条与选择窗口一起取消）。
-        onDeadEndSuspect = viewModel::onDeadEndSuspectOnly,
-        onStreamSniffed = viewModel::onStreamSniffed,
-        sniffFailed = playerState.failedSniffUrl != null,
-        // 疑似无信号（推断）的提示：判据只在这里算一次（审计 B2），
-        // 播放页不许再判一遍等级
-        suspectHint = PlaybackHealth.showsSuspectHint(playbackLevel),
         aspectMode = aspectMode,
         // 播放页的胶囊同样走 VM 写入口（与「我的」页同一个函数，P2-17 写路径收口）
         onAspectChange = { mode -> viewModel.setAspectMode(mode) },
