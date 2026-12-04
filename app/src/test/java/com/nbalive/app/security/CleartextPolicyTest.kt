@@ -76,6 +76,34 @@ class CleartextPolicyTest {
         )
     }
 
+    /**
+     * WebView 承载的源站脚本主机**必须**允许明文。
+     *
+     * 反例就是那次线上黑屏：把它禁掉 → `pjs.js` 加载被拒 → 没有播放器 → 其他线路全黑。
+     * 这条判据与上面那条是同一枚硬币的两面（该禁的禁、该放的放）。
+     */
+    @Test
+    fun `WebView 承载的源站脚本主机必须允许明文`() {
+        val xml = configText()
+        assertTrue(
+            "找不到 network_security_config.xml（cwd=${File(TestPaths.workingDirPath()).absolutePath}）—— " +
+                "这条判据会静默全绿，所以直接失败",
+            xml != null,
+        )
+        val host = "im-imgs-bucket.oss-accelerate.aliyuncs.com"
+        assertTrue(
+            "$host 没有显式的「允许明文」domain-config：源站播放器脚本 pjs.js/8.js 由 WebView 里的\n" +
+                "源站页面以 **http** 加载，禁掉它 → ERR_CLEARTEXT_NOT_PERMITTED → 播放器 iframe\n" +
+                "永不创建 → 其它线路全黑（v1.2.13 起的线上事故，实测探针日志见类 KDoc）。\n" +
+                "注意：这**不是**放松纪律 —— App 自己发起的 https-only 主机仍由上面那条判据钉住。",
+            hasDomainConfig(xml!!, host, cleartextPermitted = true),
+        )
+        assertFalse(
+            "同一台 OSS 主机绝不能同时出现在禁明文清单里（黑屏事故的根因）：双向钉住，允许=true 与禁止=false 互斥",
+            hasDomainConfig(xml!!, host, cleartextPermitted = false),
+        )
+    }
+
     @Test
     fun `确实以明文提供服务的主机不能被误伤`() {
         val xml = configText()

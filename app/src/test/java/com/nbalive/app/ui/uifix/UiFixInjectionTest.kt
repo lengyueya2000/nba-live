@@ -291,6 +291,48 @@ class UiFixInjectionTest {
         assertEquals(MatchStatus.LIVE, vm.playerState.value.match?.status)
     }
 
+    // ---------------- P18：恢复条上报只置标记 ----------------
+
+    @Test
+    fun `P18 恢复条上报只置疑似标记 绝不换线`() = vmTest {
+        val web = match(
+            id = "m-web", home = "湖人", away = "勇士", league = League.NBA,
+            status = MatchStatus.LIVE, startAtMillis = START, timeLabel = "10:00",
+        )
+        val pageA = "https://play.example.com/paps.html?id=A"
+        val pageB = "https://play.example.com/paps.html?id=B"
+        val vm = MainViewModel(
+            loadMatches = { Result.success(listOf(web)) },
+            loadSignals = {
+                MatchRepository.Detail(
+                    signals = listOf(
+                        StreamSource(id = "s0", label = "信号1", provider = Provider.JRS, pageUrl = pageA),
+                        StreamSource(id = "s1", label = "信号2", provider = Provider.JRS, pageUrl = pageB),
+                    ),
+                )
+            },
+        )
+        settle()
+        vm.playMatch(web)
+        // 两次 settle：playMatch 的 loadJob 跑完后才会把 play() 排进队列，
+        // 再跑一轮才真正落到 webFallbackUrl
+        settle()
+        settle()
+        assertEquals("夹具前提：首条线路只能走网页承载", pageA, vm.playerState.value.webFallbackUrl)
+        assertEquals(0, vm.playerState.value.selectedIndex)
+
+        vm.onDeadEndSuspectOnly()
+
+        assertTrue(
+            "P18：恢复条出现（1.5s）就该置疑似 —— 否则 1.5~9.5s 那 8 秒里 " +
+                "blocksAutoEnterPip 不生效，按 Home 会进一块坏小窗",
+            vm.playerState.value.playbackSuspect,
+        )
+        assertEquals("绝不许换线（换线会让恢复条与选择窗口消失）", 0, vm.playerState.value.selectedIndex)
+        assertEquals("网页兜底地址不许被改", pageA, vm.playerState.value.webFallbackUrl)
+        assertNull("也不许留提示（提示会盖住恢复条）", vm.playerState.value.errorMessage)
+    }
+
     // ---------------- fix-data 的短缓存：forceRefresh 的传递 ----------------
 
     @Test

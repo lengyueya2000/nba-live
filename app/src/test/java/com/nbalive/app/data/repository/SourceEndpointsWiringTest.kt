@@ -169,32 +169,16 @@ class SourceEndpointsWiringTest {
     }
 
     @Test
-    fun `播放页一次都没取到正文时不再退回入口页`() = runBlocking {
-        // 2026-12-03：WebView 已移除，原来的"退回入口页（至少还能用 WebView 打开）"
-        // 回退已删除 —— 入口页是网页地址，去掉 WebView 后它毫无用处，
-        // 只会在列表里留下点开即"暂无可用线路"的假线路。展开失败就是没有线路。
+    fun `播放页一次都没取到正文时仍退回入口页`() = runBlocking {
+        // 取不到正文 = 我们不知道里面有什么，此时入口页还有 WebView 兜底价值
         val detail = repo.loadSignals(jrkanMatch(primaryPlayHost)) { _, _ ->
             FetchResult.Unreachable("全挂")
         }
 
+        assertEquals(1, detail.signals.size)
         assertTrue(
-            "展开失败必须返回空线路，实际：${detail.signals.map { it.pageUrl }}" +
-                "（入口页是网页地址，WebView 已移除，不能再退回）",
-            detail.signals.isEmpty(),
-        )
-    }
-
-    @Test
-    fun `2026-12-03 loadSignals 只返回可直连的线路`() {
-        // WebView 已移除：数据层必须把网页播放页线路全部过滤掉。
-        // 判据用源码扫描钉住"deduped 之后有 filter { isDirectHls }"这一步 ——
-        // 行为测试（展开失败返回空）已在上面覆盖，这里防的是"过滤被删掉"的回退。
-        val src = File(TestPaths.productionRoot, "data/repository/MatchRepository.kt").readText()
-        assertTrue(
-            "MatchRepository.loadSignals 必须在去重后 filter { it.isDirectHls }，" +
-                "否则网页线路会重新进入线路列表（WebView 已移除，点开即失败）",
-            Regex("""distinctByLine\([^)]*\)\s*\n?\s*\.filter\s*\{\s*it\.isDirectHls\s*\}""")
-                .containsMatchIn(src),
+            "兜底线路必须是列表页给的那个入口页，实际：${detail.signals.map { it.pageUrl }}",
+            detail.signals.single().pageUrl == "$primaryPlayHost/play/steam824761.html",
         )
     }
 

@@ -299,6 +299,18 @@ class UiFixWiringTest {
             "U20：src/main 里不许再有裸 Log.* 调用（纪律统一走 safeLogWarn）",
             Regex("""\bLog\s*\.\s*[dwevi]\s*\(""").containsMatchIn(vm),
         )
+        // ⚠️ 这里**故意不钉文案/字面量**：`src()` 走的是 `GuardSourceScan.stripNonCode`，
+        // 它把字符串字面量一起剔掉（全仓铁律①）—— 我第一版写成
+        // `vm.contains("safeLogWarn(\"MainViewModel\"")`，判据输入里那个字面量已经不存在，
+        // 于是**生产完全正确却误红**（2026-11-01 测试调试，见 review/fix/ui-state.md §6）。
+        // 现在只判"原来那处裸 Log.w 所在的函数体里出现了 `safeLogWarn(` 调用形状"：
+        // 既抗文案重构，也不与 Lead 的 `LogCallDisciplineTest`（扫 ui/** + MainActivity
+        // 的裸 `Log.`）重复 —— 那条管"不许裸调"，这条管"原来那一处确实被改了"。
+        val sniffed = body(vm, "fun onStreamSniffed(")
+        assertTrue(
+            "onStreamSniffed 里那处裸 Log.w 必须改走 safeLogWarn（U20；不判定文案字面量）",
+            sniffed.contains("safeLogWarn("),
+        )
     }
 
     @Test
@@ -372,6 +384,22 @@ class UiFixWiringTest {
             3,
             Regex("""PipState\s*\.\s*setInPip\s*\(""").findAll(activity).count(),
         )
+    }
+
+    @Test
+    fun `P18 恢复条上报必须只置标记 不换线`() {
+        val app = src("ui/NbaLiveApp.kt")
+        assertTrue(
+            "P18：根节点必须把 PlayerScreen 的 onDeadEndSuspect 接到 VM 入口",
+            app.contains("onDeadEndSuspect = viewModel::onDeadEndSuspectOnly"),
+        )
+        val only = body(src("ui/MainViewModel.kt"), "fun onDeadEndSuspectOnly(")
+        assertFalse(
+            "P18：这个入口绝不能换线 —— 出现 advanceAfterNoSignal 会把恢复条与那 8 秒选择窗口一起取消 " +
+                "（fix-player 明确拦下过这个写法）",
+            only.contains("advanceAfterNoSignal"),
+        )
+        assertTrue("它只该置疑似标记", only.contains("markPlaybackSuspect(true)"))
     }
 
     // ---------------- 扫描自检 ----------------

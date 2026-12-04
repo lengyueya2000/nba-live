@@ -4,8 +4,14 @@ import com.nbalive.app.GuardSourceScan
 import com.nbalive.app.ui.AudioFocusPolicy
 import com.nbalive.app.ui.PipAspectReset
 import com.nbalive.app.ui.PipState
+import com.nbalive.app.ui.PlaybackHealth
+import com.nbalive.app.ui.PlayerClock
 import com.nbalive.app.ui.SystemBarsPolicy
+import com.nbalive.app.ui.WebPageDeadEndPolicy
+import com.nbalive.app.ui.WebSniffState
+import com.nbalive.app.ui.WebSniffWatchdog
 import com.nbalive.app.ui.screens.LineSwitchPolicy
+import com.nbalive.app.ui.screens.PlayerPageResolver
 import com.nbalive.app.ui.screens.VideoResolution
 import java.io.File
 import org.junit.Assert.assertEquals
@@ -17,14 +23,14 @@ import org.junit.Test
 import com.nbalive.app.TestPaths
 
 /**
- * 播放链路修复的**判据**（task-7 / `review/fix/player.md`）。
+ * 播放链路 18 条修复的**判据**（task-7 / `review/fix/player.md`）。
  *
  * ## 这个文件守什么
  *
  * 每一条都对应一个"改动之前会红"的判据：
- *  - 纯逻辑（P3 / P6 / P15 / P16 / P17）
+ *  - 纯逻辑（H6 / P2 / P3 / P4 / P5 / P6 / P10 / P12 / P13 / P14 / P15 / P16 / P17 / P18）
  *    直接断言新抽取的纯函数与纯状态类；
- *  - 纯 UI 副作用（P7 / P8 / P9 / P11 与各条"接线"、首帧自适应档位）只能扫**生产源码的结构**：
+ *  - 纯 UI 副作用（P7 / P8 / P9 / P11 与各条"接线"）只能扫**生产源码的结构**：
  *    一律走 [GuardSourceScan]（先剔注释与字符串），并锚在函数体/调用点上，
  *    而不是"文件里出现过这个名字"。
  *
@@ -35,9 +41,132 @@ import com.nbalive.app.TestPaths
  * 4. 末尾有非空性锚点，防止"零命中的空扫"。
  *
  * ⚠️ 本文件只**新增**，不改任何既有测试 —— 既有守卫的锚点（`fun PlayerScreen(` 里的
- * `ManualPipPolicy.decide` 等）在本次修复里被刻意保留。
+ * `ManualPipPolicy.decide`、`fun WebSurface(` 里的 PAUSE_ALL/RELOAD 接线、
+ * `PlayerLoadingHintPolicy.shouldShow` 等）在本次修复里被刻意保留。
  */
 class PlayerFixTest {
+
+    // ==================================================================
+    // H6（= player.md 第 1 条）「重新加载」拿旧签名
+    // ==================================================================
+
+    @Test
+    fun `H6 重新加载的导航目标必须是原始壳页 而不是当前 paps 地址`() {
+        val page = "http://play.example.com/play/mgxl/?id=9&id2="
+        val paps = "https://demo.songzenet.com/paps.html?id=OLD_ENCODED"
+        assertEquals(
+            "捷径路径下必须回到壳页重新解析，才会拿到新的 encodedStr",
+            page,
+            WebPageDeadEndPolicy.targetOnReload(page, paps),
+        )
+        assertEquals(
+            "回退路径（当前就是原页）同样回壳页，语义不变",
+            page,
+            WebPageDeadEndPolicy.targetOnReload(page, page),
+        )
+        assertNotEquals(
+            "留在 paps 地址上 = reload 同一个旧签名（就是要修的 bug）",
+            paps,
+            WebPageDeadEndPolicy.targetOnReload(page, paps),
+        )
+    }
+
+    @Test
+    fun `H6 生产代码不再 reload 当前地址 且回到壳页的重解析真的接线`() {
+        val raw = productionFile("PlayerScreen.kt").readText()
+        val code = GuardSourceScan.stripNonCode(raw)
+        assertFalse(
+            "`webView?.reload()` 重发的还是同一个 encodedStr —— 这就是 H6 的现场",
+            code.contains("webView?.reload()"),
+        )
+        assertTrue(
+            "「重新加载」必须真的调 WebPageDeadEndPolicy.targetOnReload（判据唯一来源）",
+            GuardSourceScan.callSites(raw, "WebPageDeadEndPolicy.targetOnReload") >= 1,
+        )
+        assertTrue(
+            "捷径必须能重跑一次：原 `directPlayerTried` 一次性开关必须换成显式导航代次",
+            code.contains("var reloadSeq by remember(url)"),
+        )
+        assertTrue(
+            "导航标识必须带上代次：只比地址会让「地址没变但要求重新加载」落空",
+            code.contains("if (view.tag != navigationTag)"),
+        )
+        assertTrue(
+            "AndroidView 里两次导航（工厂 + update）都必须写 navigationTag",
+            Regex("""tag\s*=\s*navigationTag""").findAll(code).count() >= 2,
+        )
+    }
+
+    // ==================================================================
+    // P2 hasStream 死参数（复核修正版）
+    // ==================================================================
+
+    @Test
+    fun `P2 hasStreamNow 只在窗口内还有新媒体请求时算在出流`() {
+        assertFalse(
+            "本次导航内没见过任何媒体请求 → 不算在出流",
+            PlaybackHealth.hasStreamNow(recentMediaRequestAtMs = 0L, nowMs = 100_000L),
+        )
+        assertTrue(
+            "刚刚拉过分片 → 页面确实在出流",
+            PlaybackHealth.hasStreamNow(recentMediaRequestAtMs = 99_500L, nowMs = 100_000L),
+        )
+        assertTrue(
+            "正好落在窗口边界上仍算在出流（闭区间）",
+            PlaybackHealth.hasStreamNow(
+                recentMediaRequestAtMs = 100_000L - PlaybackHealth.MEDIA_REQUEST_STREAM_WINDOW_MS,
+                nowMs = 100_000L,
+            ),
+        )
+        assertFalse(
+            "超出窗口 → 请求已经停了，不该再算在出流",
+            PlaybackHealth.hasStreamNow(recentMediaRequestAtMs = 97_000L, nowMs = 100_000L),
+        )
+    }
+
+    /**
+     * 复核 `verification.md` 第 2 节要求的那条：**修法不能把本功能唯一的目标场景关掉**。
+     *
+     * 现场 = 页面确实发过一次媒体请求（那条请求 404）→ 播放器画错误面板。
+     * 若 `hasStream` 接的是 `sawMediaRequest`（一旦 true 永不回 false），
+     * `shouldOffer` 的 `!hasStream` 会永远为 false，出口再也不出现。
+     */
+    @Test
+    fun `P2 目标场景 页面发过媒体请求但那条 404 时出口仍必须出现`() {
+        val requestAt = 1_000L
+        val errorDetectedAt = 2_500L
+        // 确认期（1.5s）到点时，那条失败的请求已经过去 3 秒 > 2 秒窗口
+        val firstOfferCheck = errorDetectedAt + WebPageDeadEndPolicy.CONFIRM_MS
+        assertFalse(
+            "那条 404 的请求不该被当成「还在出流」",
+            PlaybackHealth.hasStreamNow(requestAt, firstOfferCheck),
+        )
+        assertTrue(
+            "出口（恢复条）必须照常出现 —— 接 sawMediaRequest 就会永久关闭这条出口",
+            WebPageDeadEndPolicy.shouldOffer(
+                hasStream = PlaybackHealth.hasStreamNow(requestAt, firstOfferCheck),
+                pageErrorDetected = true,
+                sinceDetectedMs = WebPageDeadEndPolicy.CONFIRM_MS,
+            ),
+        )
+    }
+
+    @Test
+    fun `P2 生产代码不许再把 hasStream 写成常量`() {
+        val code = GuardSourceScan.stripNonCode(productionFile("PlayerScreen.kt").readText())
+        assertFalse(
+            "`val hasStream = false` 让 policy 的第一道否决从未武装（就是要修的死参数）",
+            code.contains("val hasStream = false"),
+        )
+        assertTrue(
+            "必须接「现在是否真的在出流」的判据",
+            code.contains("PlaybackHealth.hasStreamNow("),
+        )
+        assertTrue(
+            "死胡同判据的两处消费点都要用同一个 hasStream 变量",
+            Regex("""hasStream\s*=\s*hasStream""").findAll(code).count() >= 2,
+        )
+    }
 
     // ==================================================================
     // P3 音频焦点轮询缺恢复（复核修正版：只补轮询路径）
@@ -93,6 +222,121 @@ class PlayerFixTest {
         assertTrue(
             "暂停态不重投之后，起播必须把链接回来（否则这道保险永久失效）",
             code.contains("focusPollRearm.request()"),
+        )
+    }
+
+    // ==================================================================
+    // P4 / P5 / P10 / P14 嗅探状态与时钟注入
+    // ==================================================================
+
+    @Test
+    fun `P4 导航之后 sawMediaRequest 必须归零 否则看门狗永久失效`() {
+        val clock = FakeClock(now = 0L)
+        val state = WebSniffState(clock.asClock())
+
+        clock.now = 1_000L
+        state.markMediaRequest()
+        assertTrue("见过媒体请求", state.sawMediaRequest())
+        assertEquals("最近一次媒体请求的时刻要记得住", 1_000L, state.lastMediaRequestAtMs())
+
+        clock.now = 9_000L
+        state.onNavigationStarted()
+        assertFalse(
+            "「重新加载 / 退回原页」之后必须能再次报「疑似无信号」——" +
+                "旧实现全仓无 set(false)，这条实例从此永久沉默",
+            state.sawMediaRequest(),
+        )
+        assertEquals("媒体请求记账必须跟着导航清零", 0L, state.lastMediaRequestAtMs())
+    }
+
+    @Test
+    fun `P5 P10 导航代次变化时加载基准必须重置`() {
+        val clock = FakeClock(now = 0L)
+        val state = WebSniffState(clock.asClock())
+        val generationBefore = state.navigationGeneration
+
+        clock.now = 1_000L
+        state.onNavigationStarted()
+        assertEquals("导航起点必须取**新的**单调时刻", 1_000L, state.loadStartedAtMs())
+        assertTrue("代次必须 +1", state.navigationGeneration > generationBefore)
+
+        // 旧基准（0）下：距"加载 30.1 秒"已经到点 → 看门狗会误报
+        assertTrue(
+            "旧基准下确实会报（证明这条判据抓得到「沿旧基准计时」这个缺陷）",
+            WebSniffWatchdog.shouldReport(
+                loadStartedAt = 0L,
+                pageFinishedAt = 0L,
+                nowMs = 30_100L,
+                sawMediaRequest = false,
+            ),
+        )
+        assertFalse(
+            "导航之后必须按新的加载起点计时：刚加载 29.1 秒，还没到 30 秒硬上限",
+            WebSniffWatchdog.shouldReport(
+                loadStartedAt = state.loadStartedAtMs(),
+                pageFinishedAt = 0L,
+                nowMs = 30_100L,
+                sawMediaRequest = state.sawMediaRequest(),
+            ),
+        )
+    }
+
+    @Test
+    fun `P4 P5 P10 生产代码必须走 WebSniffState 且每次导航都复位`() {
+        val code = GuardSourceScan.stripNonCode(productionFile("PlayerScreen.kt").readText())
+        assertTrue(
+            "嗅探状态必须收进 WebSniffState（唯一复位入口）",
+            code.contains("val sniff = remember(url) { WebSniffState(clock) }"),
+        )
+        assertTrue(
+            "导航复位必须是一个具名入口，而不是散落的 set(false)",
+            code.contains("fun beginNavigation()") && code.contains("sniff.onNavigationStarted()"),
+        )
+        assertTrue(
+            "看门狗必须读 WebSniffState 里的加载起点与媒体请求记账",
+            code.contains("loadStartedAt = sniff.loadStartedAtMs()") &&
+                code.contains("sawMediaRequest = sniff.sawMediaRequest()"),
+        )
+        assertTrue(
+            "媒体请求必须在后台线程回调里记进 WebSniffState（原子类型）",
+            code.contains("sniff.markMediaRequest()"),
+        )
+        assertFalse(
+            "旧的只 set(true) 的 AtomicBoolean 形态必须消失（P4 的现场）",
+            code.contains("AtomicBoolean(false)"),
+        )
+    }
+
+    @Test
+    fun `P14 时钟必须可注入 且播放页不再散落 SystemClock`() {
+        val code = GuardSourceScan.stripNonCode(productionFile("PlayerScreen.kt").readText())
+        assertFalse("System.nanoTime 不该再出现在播放页（改用注入的单调时钟）", code.contains("System.nanoTime"))
+        assertEquals(
+            "只剩 WebSurface 体内那一处默认实现（WebSniffWatchdogTest 的单调时钟锚点就是它）",
+            1,
+            Regex("""android\.os\.SystemClock\.elapsedRealtime\s*\(\s*\)""").findAll(code).count(),
+        )
+        assertTrue("默认实现必须展开成 PlayerClock 的 lambda（可注入）", code.contains("PlayerClock {"))
+        assertTrue(
+            "卡死看门狗也必须走同一个时钟（两个 nanoTime 调用点已替换）",
+            Regex("""nowMs\s*=\s*clock\.nowMs\(\)""").findAll(code).count() >= 3,
+        )
+    }
+
+    @Test
+    fun `P14 顺带修掉 lint 的 AutoboxingStateCreation`() {
+        val code = GuardSourceScan.stripNonCode(productionFile("PlayerScreen.kt").readText())
+        assertTrue(
+            "controlsTouchSeq 必须用 mutableIntStateOf（AGP lint AutoboxingStateCreation）",
+            code.contains("var controlsTouchSeq by remember { mutableIntStateOf(0) }"),
+        )
+        assertFalse(
+            "旧写法（Integer 装箱）不许回来",
+            code.contains("var controlsTouchSeq by remember { mutableStateOf(0) }"),
+        )
+        assertTrue(
+            "同一路径上的 Long 状态也一并去装箱",
+            code.contains("mutableLongStateOf(0L)"),
         )
     }
 
@@ -172,11 +416,11 @@ class PlayerFixTest {
     }
 
     // ==================================================================
-    // P7 派生列表 remember
+    // P7 250ms ticker 的失效面 + 派生列表 remember
     // ==================================================================
 
     @Test
-    fun `P7 派生列表必须 remember`() {
+    fun `P7 派生列表必须 remember 且提示 ticker 必须搬出 PlayerScreen`() {
         val raw = productionFile("PlayerScreen.kt").readText()
         val code = GuardSourceScan.stripNonCode(raw)
 
@@ -189,6 +433,39 @@ class PlayerFixTest {
         assertTrue(
             "面板里的 providers / currentProvider 必须 remember",
             code.contains("remember(signals)") && code.contains("remember(signals, selectedIndex)"),
+        )
+        // ⚠️ P7 完整版（2026-11-01）：ticker 与判定整体搬进 `PlayerLoadingHint`，
+        // 所以"失效面收窄"这条判据现在锚在**两个**结构事实上：
+        //  ① `fun PlayerScreen(` 体内不再有 ticker / 判定（`sinceLoadMs`、`delay(250)`、`shouldShow`）；
+        //  ② ticker + derivedStateOf 判定都在 `PlayerLoadingHint` 的**函数体**里
+        //    （那正是"哪一块会被 250ms 失效"的边界）。
+        val screenBody = GuardSourceScan.functionBody(raw, "fun PlayerScreen(")
+        assertFalse(
+            "`fun PlayerScreen(` 体内还有 250ms ticker（`sinceLoadMs`）——" +
+                "它会让整块 content lambda 每 250ms 失效一次，P7 的修法被回退",
+            screenBody.contains("sinceLoadMs"),
+        )
+        assertFalse(
+            "`fun PlayerScreen(` 体内还有 `delay(250)` —— ticker 没搬出去",
+            screenBody.contains("delay(250)"),
+        )
+        assertFalse(
+            "`fun PlayerScreen(` 体内还有加载提示的判据（`shouldShow`）—— 判定也没搬出去",
+            screenBody.contains("PlayerLoadingHintPolicy.shouldShow("),
+        )
+        assertTrue(
+            "`fun PlayerScreen(` 必须只调用 `PlayerLoadingHint(...)`（渲染入口）",
+            screenBody.contains("PlayerLoadingHint("),
+        )
+        val hintBody = GuardSourceScan.functionBody(raw, "fun BoxScope.PlayerLoadingHint(")
+        assertTrue(
+            "ticker + 判定必须都收进 PlayerLoadingHint 的函数体（它是失效范围的边界）：" +
+                "`sinceLoadMs`/`delay(250)`/`derivedStateOf`/`shouldShow`/`MAX_HINT_MS` 一个都不能少",
+            hintBody.contains("sinceLoadMs") &&
+                hintBody.contains("delay(250)") &&
+                hintBody.contains("derivedStateOf") &&
+                hintBody.contains("PlayerLoadingHintPolicy.shouldShow(") &&
+                hintBody.contains("PlayerLoadingHintPolicy.MAX_HINT_MS"),
         )
     }
 
@@ -415,6 +692,82 @@ class PlayerFixTest {
     }
 
     // ==================================================================
+    // P12 死胡同探测无退避
+    // ==================================================================
+
+    @Test
+    fun `P12 探测必须退避而不是无条件 1Hz`() {
+        assertEquals(
+            "首轮密集：错误要在确认期内被发现",
+            WebPageDeadEndPolicy.PROBE_INTERVAL_MS,
+            WebPageDeadEndPolicy.probeIntervalMs(consecutiveClean = 0, hasStream = false),
+        )
+        assertEquals(
+            "还没到退避门槛时保持 1Hz",
+            WebPageDeadEndPolicy.PROBE_INTERVAL_MS,
+            WebPageDeadEndPolicy.probeIntervalMs(
+                consecutiveClean = WebPageDeadEndPolicy.CLEAN_PROBES_BEFORE_BACKOFF - 1,
+                hasStream = false,
+            ),
+        )
+        assertEquals(
+            "连续干净达到门槛 → 退避",
+            WebPageDeadEndPolicy.PROBE_INTERVAL_SLOW_MS,
+            WebPageDeadEndPolicy.probeIntervalMs(
+                consecutiveClean = WebPageDeadEndPolicy.CLEAN_PROBES_BEFORE_BACKOFF,
+                hasStream = false,
+            ),
+        )
+        assertEquals(
+            "确认在出流 → 退到 3 秒（与 1Hz 的嗅探看门狗不再叠成 2Hz）",
+            WebPageDeadEndPolicy.PROBE_INTERVAL_STREAMING_MS,
+            WebPageDeadEndPolicy.probeIntervalMs(consecutiveClean = 0, hasStream = true),
+        )
+        assertTrue(
+            "退避后的间隔必须仍小于出口窗口（1.5s + 8s），否则自动换线会迟到",
+            WebPageDeadEndPolicy.PROBE_INTERVAL_SLOW_MS <
+                WebPageDeadEndPolicy.CONFIRM_MS + WebPageDeadEndPolicy.AUTO_ADVANCE_MS,
+        )
+    }
+
+    @Test
+    fun `P12 生产代码必须消费退避判据 且探到错误要把计数清零`() {
+        val code = GuardSourceScan.stripNonCode(productionFile("PlayerScreen.kt").readText())
+        assertTrue(
+            "探测循环必须用 probeIntervalMs 决定间隔（判据唯一来源）",
+            code.contains("WebPageDeadEndPolicy.probeIntervalMs("),
+        )
+        assertTrue(
+            "探到错误/页面恢复都必须把 cleanProbes 清零，否则退避会拖慢确认",
+            Regex("""cleanProbes\s*=\s*0""").findAll(code).count() >= 2,
+        )
+    }
+
+    // ==================================================================
+    // P13 壳页多一次 OkHttp（2s 超时）
+    // ==================================================================
+
+    @Test
+    fun `P13 壳页请求超时必须压到 1 秒以内且生产消费该常量`() {
+        assertTrue(
+            "超时必须落在 800ms~1s：弱网下 2s 会把「进网页线路」整体拖慢 2 秒",
+            PlayerPageResolver.SHELL_FETCH_TIMEOUT_MS in 800L..1_000L,
+        )
+        val body = GuardSourceScan.functionBody(
+            productionFile("PlayerScreen.kt").readText(),
+            "fun WebSurface(",
+        )
+        assertTrue(
+            "WebSurface 必须用这个具名常量（否则改一处不影响另一处）",
+            body.contains("PlayerPageResolver.SHELL_FETCH_TIMEOUT_MS"),
+        )
+        assertFalse(
+            "不许退回裸 2 秒字面量",
+            body.contains("2_000L"),
+        )
+    }
+
+    // ==================================================================
     // P15 VideoResolution.findTier 每次新建 Regex
     // ==================================================================
 
@@ -507,6 +860,154 @@ class PlayerFixTest {
     }
 
     // ==================================================================
+    // P18 恢复条出现 → 自动换线之间的 8 秒窗口（复核重写版）
+    // ==================================================================
+
+    @Test
+    fun `P18 恢复条出现时必须同步上报疑似 且只报一次`() {
+        assertTrue(
+            "恢复条首次出现 → 必须上报「疑似」（那 8 秒里 playbackSuspect 原本是 false）",
+            WebPageDeadEndPolicy.shouldEscalateSuspectOnOffer(deadEndAlreadyOffered = false),
+        )
+        assertFalse(
+            "每秒轮询会重复探到同一块面板 → 只许上报一次",
+            WebPageDeadEndPolicy.shouldEscalateSuspectOnOffer(deadEndAlreadyOffered = true),
+        )
+        assertTrue(
+            "窗口确实存在：确认期 1.5s 与自动换线 9.5s 之间有 8 秒",
+            WebPageDeadEndPolicy.AUTO_ADVANCE_MS == 8_000L &&
+                WebPageDeadEndPolicy.CONFIRM_MS == 1_500L,
+        )
+    }
+
+    @Test
+    fun `P18 上报必须走轻回调 不能直接复用会立刻换线的 onPlaybackSuspect`() {
+        val raw = productionFile("PlayerScreen.kt").readText()
+        val body = GuardSourceScan.functionBody(raw, "fun WebSurface(")
+        assertTrue(
+            "恢复条出现处必须走判据",
+            body.contains("WebPageDeadEndPolicy.shouldEscalateSuspectOnOffer(pageDeadEnd)"),
+        )
+        assertTrue(
+            "必须走**只置标记**的新回调 onDeadEndSuspect，而不是 onPlaybackSuspect",
+            body.contains("onDeadEndSuspectState.value()"),
+        )
+        val code = GuardSourceScan.stripNonCode(raw)
+        assertTrue(
+            "PlayerScreen 必须暴露 onDeadEndSuspect 并把它透传给 WebSurface",
+            code.contains("onDeadEndSuspect: () -> Unit = {}") &&
+                code.contains("onDeadEndSuspect = onDeadEndSuspect"),
+        )
+        // 反向锚点：为什么必须"更轻"的回调 —— onPlaybackSuspect 置标记之后**立刻换线**。
+        // 这条断言把"接错回调"的代价钉在源码事实上，而不是靠注释提醒。
+        val vm = GuardSourceScan.stripNonCode(productionFile("MainViewModel.kt").readText())
+        val suspectBody = GuardSourceScan.functionBody(vm, "fun onPlaybackSuspect(")
+        assertTrue(
+            "MainViewModel.onPlaybackSuspect 置标记之后紧跟 advanceAfterNoSignal（会**立刻换线**）——" +
+                "所以恢复条的上报绝不能接到它上面（那样 1.5 秒就换线，恢复条与 8 秒选择窗口一起消失）",
+            suspectBody.contains("advanceAfterNoSignal("),
+        )
+
+        // 端到端接线（P18 的另一半由 `NbaLiveApp` / `MainViewModel` 提供，不在本文件的生产范围，
+        // 但**必须**被这条判据钉住：接错回调 = 直接把恢复条废掉）：
+        val light = GuardSourceScan.functionBody(vm, "fun onDeadEndSuspectOnly(")
+        assertTrue(
+            "只置标记的入口必须真的写 playbackSuspect（否则那 8 秒里 playingNow 仍为 true）",
+            light.contains("markPlaybackSuspect(true)"),
+        )
+        assertFalse(
+            "这条入口**绝不换线**：出现 advanceAfterNoSignal 就等于把恢复条与 8 秒窗口一起废掉",
+            light.contains("advanceAfterNoSignal("),
+        )
+        val app = GuardSourceScan.stripNonCode(productionFile("NbaLiveApp.kt").readText())
+        assertTrue(
+            "NbaLiveApp 必须把 PlayerScreen 的 onDeadEndSuspect 接到只置标记的入口上" +
+                "（形如 `onDeadEndSuspect = viewModel::onDeadEndSuspectOnly`）",
+            Regex("""onDeadEndSuspect\s*=[^,\n]*onDeadEndSuspectOnly""").containsMatchIn(app),
+        )
+    }
+
+    // ==================================================================
+    // P1 真机回归（雷电模拟器 2026-11-01）：恢复条按钮「点不动」
+    // ==================================================================
+
+    /**
+     * 现场：源站 404 → 恢复条渲染出来，但「重新加载 / 换线路」点不动
+     *（连点三次无状态变化、无日志；同一时刻 BACK 正常、CDP 里 URL 6 秒没变）。
+     *
+     * 根因是**声明位置**：恢复条画在 `WebSurface` 内部，而手势层
+     * `PlayerMediaGestures(Modifier.fillMaxSize())` 是视频区 `Box` 的**后置兄弟** ——
+     * 命中测试先落进手势层那棵子树，更早的兄弟子树拿不到这次点击。
+     *
+     * ⚠️ 顺带纠正一处注释误解：手势层**没有**消费点击（它不用 `detectTapGestures`，
+     * 且未锁定 + 非全屏时 `PlayerLock.gestureConfig` 给 `tapAction = PASS_THROUGH`
+     * （`onTap = null`）、`consumeTap = false`）—— 问题在命中范围，不在消费。
+     */
+    @Test
+    fun `P1真机回归 恢复条必须渲染在手势层之后 否则按钮点不动`() {
+        val raw = productionFile("PlayerScreen.kt").readText()
+        val screenBody = GuardSourceScan.functionBody(raw, "fun PlayerScreen(")
+        val gesturesAt = screenBody.indexOf("PlayerMediaGestures(")
+        val barAt = screenBody.indexOf("PlayerDeadEndBar(")
+        assertTrue(
+            "手势层不见了 —— 这条判据的锚点失效（守卫会变成摆设）",
+            gesturesAt >= 0,
+        )
+        assertTrue(
+            "恢复条不在 `fun PlayerScreen(` 函数体里 —— 是不是又搬回 WebSurface 内部了？",
+            barAt >= 0,
+        )
+        assertTrue(
+            "恢复条必须声明在手势层**之后**（下标 $barAt 应 > $gesturesAt）：" +
+                "手势层是 `Modifier.fillMaxSize()` 的兄弟，命中测试先落进它那棵子树；" +
+                "画在更早兄弟子树里的按钮点不动（真机实测：连点三次无反应、URL 6 秒没变）",
+            barAt > gesturesAt,
+        )
+
+        // 反向锚点：不许再画回 WebSurface 内部（那棵子树在手势层之前）
+        val webBody = GuardSourceScan.functionBody(raw, "fun WebSurface(")
+        assertFalse(
+            "恢复条又画回 WebSurface 内部了 —— 它在手势层**之前**的兄弟子树里，按钮一定点不动",
+            webBody.contains("PlayerDeadEndBar("),
+        )
+        // 文案的唯一来源仍在"探测到死胡同"的那一处（既有 WebPageDeadEndWiringTest 的锚点）
+        assertTrue(
+            "恢复条文案必须仍由 WebSurface 处的 WebPageDeadEndPolicy 产出" +
+                "（浮层区只渲染、不另写一份字面量）",
+            webBody.contains("WebPageDeadEndPolicy.note()") &&
+                webBody.contains("WebPageDeadEndPolicy.reloadLabel()") &&
+                webBody.contains("WebPageDeadEndPolicy.switchLabel()"),
+        )
+        // 自动换线兜底必须原样保留（9.5 秒后仍要能换下一条）
+        assertTrue(
+            "9.5 秒后的自动换线兜底不见了（换线路按钮只是与它共用同一个出口）",
+            webBody.contains("WebPageDeadEndPolicy.shouldAutoAdvance(") &&
+                webBody.contains("onPageDeadEndState.value()"),
+        )
+        // 三件事的真接线：显示上报 / 重载请求下传 / 换线路复用既有出口
+        val code = GuardSourceScan.stripNonCode(raw)
+        assertTrue(
+            "显示内容必须由 WebSurface 上报（`onDeadEndBarChanged(...)` + `WebDeadEndBar(...)`）",
+            code.contains("onDeadEndBarChanged") && code.contains("WebDeadEndBar("),
+        )
+        assertTrue(
+            "「重新加载」必须走**计数式请求**（否则布尔事件会被重组合并吞掉）",
+            code.contains("webDeadEndReloadRequests++") &&
+                webBody.contains("LaunchedEffect(reloadRequest)") &&
+                webBody.contains("WebPageDeadEndPolicy.targetOnReload("),
+        )
+        assertTrue(
+            "「换线路」必须复用既有出口 `onPageDeadEnd()`（自动换线判据的唯一入口）",
+            screenBody.contains("onPageDeadEnd()"),
+        )
+        assertTrue(
+            "恢复条必须真的渲染出两个按钮（文案来自 WebSurface 上抛的 WebDeadEndBar）",
+            code.contains("PlayerChip(label = bar.reloadLabel") &&
+                code.contains("PlayerChip(label = bar.switchLabel"),
+        )
+    }
+
+    // ==================================================================
     // 基础设施（与全仓守卫同一套纪律）
     // ==================================================================
 
@@ -519,20 +1020,26 @@ class PlayerFixTest {
             lines > 1_000,
         )
         for (name in listOf(
-            "PlayerScreen.kt",
-            "MainViewModel.kt",
-            "PlayerControls.kt",
+            "WebPageDeadEndPolicy.kt",
+            "PlaybackHealth.kt",
             "AudioFocusPolicy.kt",
+            "WebSniffWatchdog.kt",
             "SystemBarsPolicy.kt",
             "ManualPipPolicy.kt",
             "PipState.kt",
             "VideoResolution.kt",
+            "PlayerPageResolver.kt",
         )) {
             assertTrue(
                 "没扫到 $name —— 与它相关的判据会变成摆设",
                 productionFile(name).readText().lines().size > 20,
             )
         }
+    }
+
+    /** 可控单调时钟（P14 的注入点）。 */
+    private class FakeClock(var now: Long) {
+        fun asClock(): PlayerClock = PlayerClock { now }
     }
 
     private fun productionFile(name: String): File {

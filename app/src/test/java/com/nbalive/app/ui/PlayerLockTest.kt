@@ -142,6 +142,8 @@ class PlayerLockTest {
                 inPip = false,
                 controlsVisible = true,
                 locked = true,
+                streamUrl = "https://hlsz.yjjcfw.com/live/1.m3u8",
+                webFallbackUrl = null,
             ),
         )
         assertTrue(
@@ -150,6 +152,8 @@ class PlayerLockTest {
                 inPip = false,
                 controlsVisible = true,
                 locked = false,
+                streamUrl = "https://hlsz.yjjcfw.com/live/1.m3u8",
+                webFallbackUrl = null,
             ),
         )
     }

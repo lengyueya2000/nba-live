@@ -21,8 +21,9 @@ import org.junit.Test
  *
  * ## 它自己曾经是"假安全感"，被修过两轮
  *
- * 1. **2026-10-28 审计 A1/A3**：四条断言命中注释/声明（`FIRST_FRAME_WATCHDOG_MS`
- *    命中的是 `const val` 声明），外加 22 处 `assumeTrue` 路径一变就整片 skipped。
+ * 1. **2026-10-28 审计 A1/A3**：四条断言命中注释/声明（`key(webFallbackUrl)` 命中的是
+ *    解释它的注释、`FIRST_FRAME_WATCHDOG_MS` 命中的是 `const val` 声明），
+ *    外加 22 处 `assumeTrue` 路径一变就整片 skipped。
  * 2. **2026-10-29 审计「第一节残余」（task-11）**：剩下的 12 处仍是
  *    `code("X.kt").contains("符号")` —— 注释已剔，但**"文件里出现过"不等于"在这一处用上了"**：
  *    把调用搬到同文件另一个函数、或搬到没人调的死函数里，判据照样绿。
@@ -31,6 +32,7 @@ import org.junit.Test
  *
  * | 判据 | 锚点 |
  * |---|---|
+ * | 网页退后台注入暂停脚本 | `fun WebSurface(` 体内 + `ON_STOP`/`ON_START` 分支里 |
  * | 返回键走 BackPolicy | `BackHandler(...) { … }` 这一整段调用 |
  * | 详情页缺 match 给占位 | `Route.DETAIL -> when (…)` 这个路由分支的 `when` 块 |
  * | 系统栏方向 / 浮层计时 | `DisposableEffect(...) { … }` / `LaunchedEffect(...) { … }` 体内 |
@@ -85,6 +87,55 @@ class DeadCodeWiringGuardTest {
         }
         if (Regex("""\bdelay\s*\(\s*15_?000\s*[,)]""").containsMatchIn(code)) {
             out += "退回了裸 `delay(15_000)`：15 秒对弱网首帧太紧，会误杀健康线路（01-P1-5）"
+        }
+        return out
+    }
+
+    /** 01-P2-4 第一层：`WebSurface` 必须包在真实调用 `key(webFallbackUrl) { … }` 里。 */
+    private fun webRebuildViolations(rawPlayer: String): List<String> {
+        val code = GuardSourceScan.stripNonCode(rawPlayer)
+        return if (Regex("""\bkey\s*\(\s*webFallbackUrl\s*\)\s*\{""").containsMatchIn(code)) {
+            emptyList()
+        } else {
+            listOf(
+                "没看到真实调用 `key(webFallbackUrl) { … }`：换网页线路时复用同一个 WebView，" +
+                    "旧页面的在途嗅探会把已判失败的线路重新升级（界面显示 B、实际播 A）",
+            )
+        }
+    }
+
+    /** 01-P2-4 第二层：`onStreamSniffed` 必须校验 Referer 归属（调用点而非声明）。 */
+    private fun sniffOwnershipViolations(rawVm: String): List<String> =
+        if (GuardSourceScan.callSites(rawVm, "belongsToPage") >= 1) {
+            emptyList()
+        } else {
+            listOf("belongsToPage(...) 零调用点：嗅探升级不再校验页面归属（01-P2-4 第二层防线）")
+        }
+
+    /**
+     * 01-P2-3：`PAUSE_ALL` / `RESUME_PAUSED` 必须在 **`WebSurface` 函数体内**，
+     * 且分别挂在 `ON_STOP` / `ON_START` 分支上 —— 不是文件里随便一处 `contains`。
+     */
+    private fun webPauseViolations(rawPlayer: String): List<String> {
+        val out = mutableListOf<String>()
+        val body = GuardSourceScan.functionBody(rawPlayer, "fun WebSurface(")
+        val stopBranches = GuardSourceScan.branchBlocks(body, "Lifecycle.Event.ON_STOP")
+        val startBranches = GuardSourceScan.branchBlocks(body, "Lifecycle.Event.ON_START")
+        if (stopBranches.isEmpty()) out += "WebSurface 体内找不到 `Lifecycle.Event.ON_STOP` 分支"
+        if (startBranches.isEmpty()) out += "WebSurface 体内找不到 `Lifecycle.Event.ON_START` 分支"
+        val pauseCall = Regex(
+            """\bevaluateJavascript\s*\(\s*WebMediaPauseScript\s*\.\s*PAUSE_ALL\b""",
+        )
+        val resumeCall = Regex(
+            """\bevaluateJavascript\s*\(\s*WebMediaPauseScript\s*\.\s*RESUME_PAUSED\b""",
+        )
+        if (stopBranches.isNotEmpty() && stopBranches.none { pauseCall.containsMatchIn(it) }) {
+            out += "ON_STOP 分支里没有注入 `evaluateJavascript(WebMediaPauseScript.PAUSE_ALL, …)`：" +
+                "锁屏后 HTML5 声音还会外放（01-P2-3）"
+        }
+        if (startBranches.isNotEmpty() && startBranches.none { resumeCall.containsMatchIn(it) }) {
+            out += "ON_START 分支里没有 `evaluateJavascript(WebMediaPauseScript.RESUME_PAUSED, …)`：" +
+                "只暂停不恢复，回前台没声"
         }
         return out
     }
@@ -217,6 +268,21 @@ class DeadCodeWiringGuardTest {
     }
 
     @Test
+    fun `网页播放器必须按 URL 重建 否则切线路会串流`() {
+        assertNoViolations("WebView 重建判据不合格", webRebuildViolations(code("PlayerScreen.kt")))
+    }
+
+    @Test
+    fun `嗅探升级必须校验页面归属`() {
+        assertNoViolations("嗅探归属判据不合格", sniffOwnershipViolations(code("MainViewModel.kt")))
+    }
+
+    @Test
+    fun `网页退后台必须注入媒体暂停脚本`() {
+        assertNoViolations("媒体暂停脚本判据不合格", webPauseViolations(code("PlayerScreen.kt")))
+    }
+
+    @Test
     fun `所有状态胶囊调用点都要传 isPostponed`() {
         // 02-P2-10：Match.isPostponed 算好了却没人渲染，延期场次在界面上
         // 与「未开赛」无法区分。接线后必须**每个**调用点都传，
@@ -285,6 +351,53 @@ class DeadCodeWiringGuardTest {
         // 这里对每条升级后的判据同时断言两件事：
         //   (a) 旧的文件级 contains 确实为真（证明"改前不会红"）；
         //   (b) 新判据必须判违规（证明"改后回退即红"）。
+
+        // ---- WebSurface / PAUSE_ALL + RESUME_PAUSED ----
+        val webPauseOk = """
+            @Composable
+            private fun WebSurface(url: String, onStreamFound: (String) -> Unit = {}) {
+                val webView: WebView? = null
+                DisposableEffect(url) {
+                    val observer = LifecycleEventObserver { _, event ->
+                        when (event) {
+                            Lifecycle.Event.ON_STOP -> {
+                                webView?.evaluateJavascript(WebMediaPauseScript.PAUSE_ALL, null)
+                            }
+                            Lifecycle.Event.ON_START -> {
+                                webView?.evaluateJavascript(WebMediaPauseScript.RESUME_PAUSED, null)
+                            }
+                            else -> Unit
+                        }
+                    }
+                    onDispose { }
+                }
+            }
+        """.trimIndent()
+        assertTrue(
+            "合规的 WebSurface 样本被判违规（判据有假红）：\n" +
+                webPauseViolations(webPauseOk).joinToString("\n"),
+            webPauseViolations(webPauseOk).isEmpty(),
+        )
+        val webPauseMutant = """
+            @Composable
+            private fun WebSurface(url: String, onStreamFound: (String) -> Unit = {}) {
+                DisposableEffect(url) {
+                    onDispose { }
+                }
+            }
+
+            /** 死代码：判据被搬到这里，WebSurface 里其实什么都没注入 */
+            private fun deadInjectionHelper(webView: WebView?) {
+                webView?.evaluateJavascript(WebMediaPauseScript.PAUSE_ALL, null)
+                webView?.evaluateJavascript(WebMediaPauseScript.RESUME_PAUSED, null)
+            }
+        """.trimIndent()
+        assertTrue(
+            "旧的文件级判据会放过这个变异（说明改前确实不会红）",
+            GuardSourceScan.stripNonCode(webPauseMutant).contains("WebMediaPauseScript.PAUSE_ALL") &&
+                GuardSourceScan.stripNonCode(webPauseMutant).contains("WebMediaPauseScript.RESUME_PAUSED"),
+        )
+        assertTrue("注入被搬到死函数后，新判据必须变红", rejects { webPauseViolations(webPauseMutant) })
 
         // ---- BackHandler / BackPolicy ----
         val backOk = """
