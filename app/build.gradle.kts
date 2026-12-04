@@ -38,8 +38,8 @@ android {
         applicationId = "com.nbalive.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 38
-        versionName = "1.2.34"
+        versionCode = 39
+        versionName = "1.2.35"
         vectorDrawables { useSupportLibrary = true }
     }
 
