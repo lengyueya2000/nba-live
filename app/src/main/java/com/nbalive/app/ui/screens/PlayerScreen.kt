@@ -101,6 +101,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -136,6 +137,7 @@ import com.nbalive.app.ui.WebErrorProbeScript
 import com.nbalive.app.ui.WebPageDeadEndPolicy
 import com.nbalive.app.ui.WebSniffWatchdog
 import com.nbalive.app.ui.PlayerLock
+import com.nbalive.app.ui.VodRefererPolicy
 import com.nbalive.app.ui.components.LeagueChip
 import com.nbalive.app.ui.components.StatusChip
 import com.nbalive.app.ui.components.TeamLogo
@@ -445,7 +447,7 @@ fun PlayerScreen(
                     handle = videoHandle,
                     onError = onPlaybackError,
                     reconnectNonce = reconnectNonce,
-                    initialSeekMs = if (isVod) initialSeekMs else 0L,
+                    initialSeekMs = if (isVod) initialSeekMs else 0L, isVod = isVod,
                     onReplayProgress = onReplayProgress,
                 )
                 webFallbackUrl != null -> {
@@ -2240,6 +2242,8 @@ private fun VideoSurface(
     reconnectNonce: Long = 0L,
     /** 录像续播起始位置（毫秒）；0 = 从头播。 */
     initialSeekMs: Long = 0L,
+    /** 是否录像回放：VOD 的 m3u8 常是跨域名双层结构，需按请求域名动态设 Referer。 */
+    isVod: Boolean = false,
     /** 录像位置上报（节流后调用；VM 写历史）。 */
     onReplayProgress: (Long, Long) -> Unit = { _, _ -> },
 ) {
@@ -2633,6 +2637,7 @@ private fun VideoSurface(
             val dataSourceFactory = RefererDataSourceFactory(
                 refererProvider = { currentReferer.value },
                 userAgent = HttpClient.USER_AGENT,
+                perRequestReferer = isVod,
             )
 
             val player = ExoPlayer.Builder(ctx)
@@ -3449,17 +3454,51 @@ private class FocusPollRearm {
 private class RefererDataSourceFactory(
     private val refererProvider: () -> String?,
     private val userAgent: String,
+    /** VOD 开启：m3u8 双层结构里子清单/分片跨域，需按请求域名动态设 Referer。 */
+    private val perRequestReferer: Boolean = false,
 ) : DataSource.Factory {
 
     override fun createDataSource(): DataSource {
+        val initialReferer = refererProvider()?.takeIf { it.isNotBlank() }
         val headers = buildMap {
-            refererProvider()?.takeIf { it.isNotBlank() }?.let { put("Referer", it) }
+            initialReferer?.let { put("Referer", it) }
             put("Accept", "*/*")
         }
-        return OkHttpDataSource.Factory(HttpClient.shared.client)
+        val http = OkHttpDataSource.Factory(HttpClient.shared.client)
             .setDefaultRequestProperties(headers)
             .setUserAgent(userAgent)
             .createDataSource()
+        // 2026-12-06：录像的 m3u8 主清单指向另一个域名的子清单，
+        // 该域名要求 Referer 是它自己（带初始域名会 403）。直播不涉及，保持原行为。
+        return if (perRequestReferer) PerRequestRefererDataSource(http, initialReferer) else http
+    }
+}
+
+/**
+ * 逐请求覆盖 Referer 的 DataSource 包装（2026-12-06，仅 VOD 用）。
+ *
+ * Media3 的 `setDefaultRequestProperties` 给所有请求设同一个 Referer；
+ * 而录像 m3u8 的子清单/分片在另一个域名，要求 Referer 是当前资源域名。
+ * 这里在每次 `open()` 时按 [dataSpec] 的 URI 重新算 Referer，覆盖默认值。
+ */
+@androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
+private class PerRequestRefererDataSource(
+    private val delegate: DataSource,
+    private val initialReferer: String?,
+) : DataSource by delegate {
+
+    override fun open(dataSpec: DataSpec): Long {
+        val referer = VodRefererPolicy.refererForRequest(
+            initialReferer,
+            dataSpec.uri.toString(),
+        )
+        val patched = dataSpec.buildUpon().setHttpRequestHeaders(
+            buildMap {
+                referer?.let { put("Referer", it) }
+                put("Accept", "*/*")
+            },
+        ).build()
+        return delegate.open(patched)
     }
 }
 
