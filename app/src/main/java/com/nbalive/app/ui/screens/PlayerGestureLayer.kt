@@ -6,6 +6,7 @@ import android.content.ContextWrapper
 import android.media.AudioManager
 import android.provider.Settings
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -41,6 +42,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nbalive.app.ui.SeekGesturePolicy
+import com.nbalive.app.ui.theme.PlayerRadius
+import com.nbalive.app.ui.theme.PlayerVisual
 import com.nbalive.app.ui.theme.Radius
 import com.nbalive.app.ui.theme.Space
 import com.nbalive.app.ui.theme.accentBrush
@@ -523,8 +526,9 @@ private fun MediaOsdView(osd: MediaOsd, modifier: Modifier = Modifier) {
     }
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(Radius.card))
-            .background(Color.Black.copy(alpha = 0.62f))
+            .clip(RoundedCornerShape(PlayerRadius.panel))
+            .background(PlayerVisual.PillBackground)
+            .border(1.dp, PlayerVisual.PillBorder, RoundedCornerShape(PlayerRadius.panel))
             .padding(horizontal = Space.md, vertical = Space.sm),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Space.sm),
@@ -532,7 +536,7 @@ private fun MediaOsdView(osd: MediaOsd, modifier: Modifier = Modifier) {
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = Color.White,
+            tint = PlayerVisual.OnVideo,
             modifier = Modifier.size(18.dp),
         )
         // 竖向细进度条：和"上下滑动"的方向一致，比横向条更好读
@@ -541,7 +545,7 @@ private fun MediaOsdView(osd: MediaOsd, modifier: Modifier = Modifier) {
                 .width(4.dp)
                 .height(46.dp)
                 .clip(RoundedCornerShape(2.dp))
-                .background(Color.White.copy(alpha = 0.28f)),
+                .background(PlayerVisual.ChipBorder),
         ) {
             Box(
                 modifier = Modifier
@@ -553,7 +557,7 @@ private fun MediaOsdView(osd: MediaOsd, modifier: Modifier = Modifier) {
         }
         Text(
             text = "$percent%",
-            color = Color.White,
+            color = PlayerVisual.OnVideo,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
@@ -602,15 +606,16 @@ private fun nowClockText(): String {
 fun PlayerClock(modifier: Modifier = Modifier) {
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(Radius.chip))
-            .background(Color.Black.copy(alpha = 0.48f))
+            .clip(RoundedCornerShape(PlayerRadius.pill))
+            .background(PlayerVisual.PillBackground)
+            .border(1.dp, PlayerVisual.PillBorder, RoundedCornerShape(PlayerRadius.pill))
             .padding(horizontal = Space.md, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Text(
             text = rememberClockText(),
-            color = Color.White,
+            color = PlayerVisual.OnVideo,
             fontSize = 13.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
@@ -636,14 +641,15 @@ fun PlayerQualityPill(
     if (label == null) return
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(Radius.chip))
-            .background(Color.Black.copy(alpha = 0.48f))
+            .clip(RoundedCornerShape(PlayerRadius.pill))
+            .background(PlayerVisual.PillBackground)
+            .border(1.dp, PlayerVisual.PillBorder, RoundedCornerShape(PlayerRadius.pill))
             .padding(horizontal = Space.sm, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = label,
-            color = Color.White.copy(alpha = 0.9f),
+            color = PlayerVisual.OnVideoMuted,
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,

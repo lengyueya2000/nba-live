@@ -19,6 +19,9 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -76,11 +79,11 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.Icons
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
@@ -142,6 +145,8 @@ import com.nbalive.app.ui.components.LeagueChip
 import com.nbalive.app.ui.components.StatusChip
 import com.nbalive.app.ui.components.TeamLogo
 import com.nbalive.app.ui.leagueLabel
+import com.nbalive.app.ui.theme.PlayerRadius
+import com.nbalive.app.ui.theme.PlayerVisual
 import com.nbalive.app.ui.theme.Radius
 import com.nbalive.app.ui.theme.accentBrush
 import com.nbalive.app.ui.theme.Space
@@ -631,14 +636,15 @@ fun PlayerScreen(
                 Box(
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .clip(RoundedCornerShape(Radius.card))
-                        .background(Color.Black.copy(alpha = 0.72f))
+                        .clip(RoundedCornerShape(PlayerRadius.panel))
+                        .background(PlayerVisual.OsdBackground)
+                        .border(1.dp, PlayerVisual.PillBorder, RoundedCornerShape(PlayerRadius.panel))
                         .padding(horizontal = Space.lg, vertical = Space.sm),
                 ) {
                     Text(
                         text = PlayerControls.formatPlaybackTime(seekHintMs),
                         style = MaterialTheme.typography.titleMedium,
-                        color = Color.White,
+                        color = PlayerVisual.OnVideo,
                     )
                 }
             }
@@ -791,8 +797,9 @@ fun PlayerScreen(
                 ) {
                     Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(Radius.chip))
-                            .background(Color.Black.copy(alpha = 0.68f))
+                            .clip(RoundedCornerShape(PlayerRadius.pill))
+                            .background(PlayerVisual.OsdBackground)
+                            .border(1.dp, PlayerVisual.PillBorder, RoundedCornerShape(PlayerRadius.pill))
                             .padding(horizontal = Space.md, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -800,12 +807,12 @@ fun PlayerScreen(
                         Icon(
                             imageVector = Icons.Filled.Lock,
                             contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.92f),
+                            tint = PlayerVisual.OnVideoMuted,
                             modifier = Modifier.size(14.dp),
                         )
                         Text(
                             text = "已锁定 · 点右侧锁按钮解锁",
-                            color = Color.White.copy(alpha = 0.92f),
+                            color = PlayerVisual.OnVideoMuted,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
                         )
@@ -856,8 +863,9 @@ fun PlayerScreen(
                         .fillMaxWidth()
                         .padding(horizontal = Space.lg)
                         .padding(bottom = 76.dp)
-                        .clip(RoundedCornerShape(Radius.btn))
-                        .background(Color.Black.copy(alpha = 0.5f))
+                        .clip(RoundedCornerShape(PlayerRadius.chip))
+                        .background(PlayerVisual.SeekBarBackground)
+                        .border(1.dp, PlayerVisual.PillBorder, RoundedCornerShape(PlayerRadius.chip))
                         .padding(horizontal = Space.md, vertical = Space.xs),
                 ) {
                     VodSeekBar(handle = videoHandle, onInteract = { touchControls() })
@@ -877,11 +885,7 @@ fun PlayerScreen(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f)),
-                            ),
-                        )
+                        .background(PlayerVisual.BottomScrim)
                         .padding(horizontal = Space.lg, vertical = Space.md),
                 ) {
                     Row(
@@ -1020,7 +1024,7 @@ fun PlayerScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.55f))
+                    .background(PlayerVisual.PanelScrim)
                     .clickable(
                         onClickLabel = "关闭面板",
                         role = Role.Button,
@@ -1342,7 +1346,7 @@ private fun BoxScope.PlayerLoadingHint(
         Text(
             text = "正在连接源站播放页…",
             style = MaterialTheme.typography.labelMedium,
-            color = Color.White.copy(alpha = 0.8f),
+            color = PlayerVisual.OnVideoMuted,
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .padding(Space.sm),
@@ -1402,8 +1406,9 @@ private fun BoxScope.PlayerDeadEndBar(
     ) {
         Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(Radius.card))
-                .background(Color.Black.copy(alpha = 0.86f))
+                .clip(RoundedCornerShape(PlayerRadius.panel))
+                .background(PlayerVisual.RecoveryBackground)
+                .border(1.dp, PlayerVisual.PillBorder, RoundedCornerShape(PlayerRadius.panel))
                 .padding(horizontal = Space.md, vertical = Space.sm),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(Space.sm),
@@ -1411,7 +1416,7 @@ private fun BoxScope.PlayerDeadEndBar(
             Text(
                 text = bar.note,
                 style = MaterialTheme.typography.labelMedium,
-                color = Color.White.copy(alpha = 0.9f),
+                color = PlayerVisual.OnVideoMuted,
             )
             // 两个胶囊的标签本身就是动作词（「重新加载」「换线路」），
             // 所以 PlayerChip 的 actionLabel 用默认值（= label）即可。
@@ -1493,7 +1498,7 @@ private fun BoxScope.PlayerPickerPanel(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.45f))
+            .background(PlayerVisual.PanelScrim)
             .clickable(
                 onClickLabel = "关闭面板",
                 role = Role.Button,
@@ -1850,10 +1855,21 @@ private fun VideoControlButton(
 ) {
     // 触控区 48dp（无障碍最小值），视觉圆 34dp：
     // 外层负责点击，内层负责画圆，两者分开才不会把圆撑大。
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val base = if (highlighted) MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
+    else PlayerVisual.PillBackground
+    val background by animateColorAsState(
+        targetValue = if (pressed) PlayerVisual.IconButtonPressed else base,
+        animationSpec = tween(PlayerVisual.PressFeedbackMs, easing = LinearEasing),
+        label = "playerIconButtonPress",
+    )
     Box(
         modifier = modifier
             .size(48.dp)
             .clickable(
+                interactionSource = interaction,
+                indication = null,
                 onClickLabel = description,
                 role = Role.Button,
                 onClick = onClick,
@@ -1864,20 +1880,15 @@ private fun VideoControlButton(
             modifier = Modifier
                 .size(34.dp)
                 .clip(CircleShape)
-                .background(
-                    if (highlighted) {
-                        MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
-                    } else {
-                        Color.Black.copy(alpha = 0.45f)
-                    }
-                ),
+                .background(background)
+                .border(1.dp, PlayerVisual.PillBorder, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 icon,
                 contentDescription = description,
                 modifier = Modifier.size(19.dp),
-                tint = Color.White,
+                tint = PlayerVisual.OnVideo,
             )
         }
     }
@@ -2030,7 +2041,7 @@ private fun VodSeekBar(handle: VideoPlayerHandle, onInteract: () -> Unit) {
     val upper = duration.coerceAtLeast(1L).toFloat()
     var dragMs by remember { mutableLongStateOf(-1L) }
     val shownMs = if (dragMs >= 0L) dragMs else handle.positionMs.coerceIn(0L, duration)
-    val textStyle = MaterialTheme.typography.labelSmall.copy(color = Color.White)
+    val textStyle = MaterialTheme.typography.labelSmall.copy(color = PlayerVisual.OnVideo)
 
     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(
@@ -2041,6 +2052,11 @@ private fun VodSeekBar(handle: VideoPlayerHandle, onInteract: () -> Unit) {
         Slider(
             value = shownMs.toFloat().coerceIn(0f, upper),
             valueRange = 0f..upper,
+            colors = SliderDefaults.colors(
+                thumbColor = MaterialTheme.colorScheme.primary,
+                activeTrackColor = MaterialTheme.colorScheme.primary,
+                inactiveTrackColor = PlayerVisual.ChipBorder,
+            ),
             onValueChange = { value ->
                 dragMs = value.toLong()
                 onInteract()
@@ -2074,10 +2090,19 @@ private fun PlayerIconButton(
 ) {
     // 触控区 48dp（无障碍最小值），视觉圆 40dp：
     // 外层负责点击，内层负责画圆，两者分开才不会把圆撑大。
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val background by animateColorAsState(
+        targetValue = if (pressed) PlayerVisual.IconButtonPressed else PlayerVisual.IconButtonBackground,
+        animationSpec = tween(PlayerVisual.PressFeedbackMs, easing = LinearEasing),
+        label = "playerIconButtonPress",
+    )
     Box(
         modifier = Modifier
             .size(48.dp)
             .clickable(
+                interactionSource = interaction,
+                indication = null,
                 onClickLabel = description,
                 role = Role.Button,
                 onClick = onClick,
@@ -2088,13 +2113,14 @@ private fun PlayerIconButton(
             modifier = Modifier
                 .size(40.dp)
                 .clip(CircleShape)
-                .background(Color.White.copy(alpha = 0.10f)),
+                .background(background)
+                .border(1.dp, PlayerVisual.PillBorder, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 icon,
                 contentDescription = description,
-                tint = Color.White,
+                tint = PlayerVisual.OnVideo,
                 modifier = Modifier.size(20.dp),
             )
         }
@@ -2125,11 +2151,21 @@ private fun PlayerChip(
     // 贴在容器顶部 —— 文字会明显偏上（实测：11sp 文字在 40dp 胶囊里
     // 上边只剩 2dp、下边空 20dp），用户反馈"按钮文字没居中"。
     // Box 的 contentAlignment = Center 让文字在两个方向都真正居中。
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val background by animateColorAsState(
+        targetValue = if (pressed) PlayerVisual.ChipPressed else Color.Transparent,
+        animationSpec = tween(PlayerVisual.PressFeedbackMs, easing = LinearEasing),
+        label = "playerChipPress",
+    )
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(Radius.btn))
-            .border(1.dp, Color.White.copy(alpha = 0.26f), RoundedCornerShape(Radius.btn))
+            .clip(RoundedCornerShape(PlayerRadius.chip))
+            .background(background)
+            .border(1.dp, PlayerVisual.ChipBorder, RoundedCornerShape(PlayerRadius.chip))
             .clickable(
+                interactionSource = interaction,
+                indication = null,
                 onClickLabel = actionLabel,
                 role = Role.Button,
                 onClick = onClick,
@@ -2142,7 +2178,7 @@ private fun PlayerChip(
     ) {
         Text(
             text = label,
-            color = Color.White,
+            color = PlayerVisual.OnVideo,
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
